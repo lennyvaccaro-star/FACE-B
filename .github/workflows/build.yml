@@ -33,7 +33,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: FACE-B-macOS, path: dist/FACE-B-macOS.zip }
   listen: # the plugin at work on a real Apple Silicon Mac
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DFACEB_TESTS=ON && cmake --build build --target faceb_host_test faceb_purity -j 4
