@@ -5,7 +5,7 @@
 #include "Digger.h"
 #include "Fx.h"
 
-struct ModelStore { ModelStore(); faceb::Models models; bool ok = false; };
+struct ModelStore { ModelStore(); faceb::Models models; bool ok = false; juce::File catalogue; };
 
 struct PadSound : juce::ReferenceCountedObject { faceb::RenderedPad pad; using Ptr = juce::ReferenceCountedObjectPtr<PadSound>; };
 
@@ -38,6 +38,7 @@ public:
     void nextRecord();
     void startDigging() { digging = true; wakeFetchers(); }   // fills the basket ahead of time
     int recordsReady() const;
+    int catalogueSize() const { return digger.catalogueSize(); }
     void previousRecord();
     void loadFile (const juce::File&);
     void loadRecord (const RecordInfo&);

@@ -7,7 +7,7 @@ ModelStore::ModelStore()
 {
     const auto exe = File::getSpecialLocation (File::currentExecutableFile);
     Array<File> places { exe.getParentDirectory().getParentDirectory().getChildFile ("Resources/models.fbw"), exe.getSiblingFile ("models.fbw"), File (SystemStats::getEnvironmentVariable ("FACEB_MODELS", exe.getFullPathName())) };
-    for (auto& f : places) if (f.existsAsFile() && f.getFileName().endsWith (".fbw") && models.load (f.getFullPathName().toStdString())) { ok = true; return; }
+    for (auto& f : places) if (f.existsAsFile() && f.getFileName().endsWith (".fbw") && models.load (f.getFullPathName().toStdString())) { ok = true; catalogue = f.getSiblingFile ("catalogue.json"); return; }
 }
 
 static File stashFile() { return Digger::dataFolder().getChildFile ("stash.xml"); }
@@ -35,6 +35,7 @@ FaceBProcessor::FaceBProcessor() : AudioProcessor (BusesProperties().withOutput 
     pPitch = g ("pitch"); pTape = g ("tape"); pGate = g ("gate"); pLoop = g ("loop"); pTone = g ("tone"); pDust = g ("dust"); pSlow = g ("slowed"); pKey = g ("key"); pSync = g ("sync"); pBpm = g ("bpm"); pGain = g ("gain"); pSeq = g ("seq"); pRate = g ("rate"); pSnap = g ("snap");
     static const char* ids[] = { "vox", "drums", "bass", "music" }; for (size_t i = 0; i < 4; ++i) { mutes[i] = g (String (ids[i]) + "Mute"); solos[i] = g (String (ids[i]) + "Solo"); }
     for (auto& p : playPos) p = -1.0f;
+    digger.loadCatalogue (store->catalogue);
     status = store->ok ? "Press Next record, or drop a sound here" : "models.fbw is missing: reinstall FACE B";
     if (auto x = parseXML (stashFile())) { auto q = ValueTree::fromXml (*x); if (q.hasType ("STASH")) stash = q; }
     digThread.startThread (Thread::Priority::low); renderThread.startThread (Thread::Priority::normal); for (int i = 0; i < 8; ++i) fetchers.add (new Fetcher (*this))->startThread (Thread::Priority::low); startTimerHz (12);
@@ -163,10 +164,13 @@ void FaceBProcessor::fetchLoop (Thread& t)
     while (! t.threadShouldExit())
     {
         const auto f = getFilter(); bool wanted = digging && store->ok;
-        { const ScopedLock sl (basketLock); int n = 0; for (auto& b : basket) n += b->filter == f; wanted &= n < 6; }
+        { const ScopedLock sl (basketLock); const double bpm = targetBpm(); auto suits = [&] (const Ready& b) { return b.filter == f && (bpm <= 0 || stretchNeeded (b.rec->grid.bpm, bpm) <= 1.12); };
+          for (size_t i = basket.size(); i-- > 0;) if (! suits (*basket[i])) { spare.push_back (std::move (basket[i])); basket.erase (basket.begin() + (std::ptrdiff_t) i); } // the song changed tempo: make room
+          for (size_t i = spare.size(); i-- > 0;) if (basket.size() < 6 && suits (*spare[i])) { basket.push_back (std::move (spare[i])); spare.erase (spare.begin() + (std::ptrdiff_t) i); }
+          while (spare.size() > 6) spare.erase (spare.begin()); wanted &= basket.size() < 6; }
         if (! wanted) { t.wait (-1); continue; }
         const Digger::Stop stop = [&] { return t.threadShouldExit() || ! (getFilter() == f); };
-        const auto t1 = Time::getMillisecondCounter(); auto p = fromStash (f); String e; if (! p) { p = std::make_unique<Ready>(); p->filter = f; e = digger.findNext (f, p->info, p->widened, stop); }
+        const auto t1 = Time::getMillisecondCounter(); auto p = fromStash (f); String e; if (! p) { p = std::make_unique<Ready>(); p->filter = f; if (! digger.fromCatalogue (f, targetBpm(), p->info, g)) e = digger.findNext (f, p->info, p->widened, stop); }
         if (e.isNotEmpty()) { if (e != "stopped") { { const ScopedLock sl (basketLock); fetchError = e; } landed.signal(); t.wait (jmin (30000, 1500 << jmin (4, failures++))); } continue; }
         const auto t2 = Time::getMillisecondCounter(); ++stats.found; stats.msFind += (int) (t2 - t1); e = prepare (p->info, p->rec, stop, true, g); if (stop()) continue; stats.msPrepare += (int) (Time::getMillisecondCounter() - t2); if (e == "no beat") ++stats.beat; else if (e == "wrong tempo") ++stats.tempo; else if (e.isNotEmpty()) ++stats.net; if (e.isNotEmpty()) { if (e.startsWith ("No conn") || e.startsWith ("archive.org")) { { const ScopedLock sl (basketLock); fetchError = e; } t.wait (1000); } continue; }
         failures = 0; const double bpm = targetBpm(), stretch = bpm > 0 ? stretchNeeded (p->rec->grid.bpm, bpm) : 1.0; const auto mine = p->info;

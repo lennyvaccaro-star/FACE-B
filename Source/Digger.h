@@ -10,7 +10,7 @@ struct RecordInfo
 {
     juce::String id, title, artist, year, licenceUrl, pageUrl, fileUrl, localPath, coverUrl, direct; // direct: the server that holds the file, valid for a while
     double excerptStart = -1;
-    juce::int64 clipFrom = 0, clipSize = 0;   // only this part of the MP3 is downloaded (0 = all of it)
+    juce::int64 clipFrom = 0, clipSize = 0, fileSize = 0; double seconds = 0; int downloads = 0;   // only this part of the MP3 is downloaded (0 = all of it)
     std::array<faceb::Chop, faceb::numPads> chops;
     bool hasChops = false;
 
@@ -43,6 +43,11 @@ public:
     using Stop = std::function<bool()>;
     // finds one random playable record ; empty error = ok ; may be called from several threads
     juce::String findNext (const DigFilter&, RecordInfo& out, bool& widened, const Stop&);
+    // the catalogue shipped with the plugin: records already heard once, with their tempo
+    struct Entry { RecordInfo info; double bpm = 0; int styles = 0, regions = 0; };
+    static juce::var toJson (const Entry&); void loadCatalogue (const juce::File&); int catalogueSize() const { return (int) catalogue.size(); }
+    bool fromCatalogue (const DigFilter&, double bpm, RecordInfo& out, std::mt19937&);
+    static void chooseClip (RecordInfo&, std::mt19937&);
     juce::String fetchPart (const RecordInfo&, juce::int64 offset, juce::int64 size, juce::MemoryBlock&, const Stop&); // of the clip
     static juce::File clipFile (const RecordInfo&); static bool storeClip (const RecordInfo&, const juce::MemoryBlock&);
     juce::String fetch (const RecordInfo&, juce::File& out, const Stop&);
@@ -60,7 +65,7 @@ private:
     static bool get (const juce::URL&, juce::MemoryBlock&, const Stop&, juce::int64 maxBytes, juce::String& error, const juce::String& range = {});
     juce::String refill (const DigFilter&, const Stop&); static juce::File poolFile (const juce::String& query);
     juce::CriticalSection poolLock; std::vector<RecordInfo> pool; DigFilter poolFilter; int poolRelax = 0; bool poolValid = false;
-    std::set<juce::String> seen;
+    std::set<juce::String> seen, heard; std::vector<Entry> catalogue; bool heardLoaded = false;
     std::mt19937 rng { std::random_device{}() };
 };
 

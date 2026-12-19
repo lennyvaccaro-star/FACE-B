@@ -4,6 +4,7 @@
 #include "../Source/PluginEditor.h"
 #include <iostream>
 #include <thread>
+#include <map>
 #include <chrono>
 using namespace juce;
 static int fails = 0;
@@ -28,24 +29,47 @@ static int online (const String& argv1)
     check (searches >= 7, "archive.org searches answer");
     // a beatmaker at 130 BPM who listens to each record for 8 seconds, in real time
     h.bpm = 130; h.play = true; std::atomic<bool> stop { false }; std::atomic<int> blocks { 0 }, late { 0 }; std::atomic<double> worst { 0 };
-    std::thread audio ([&] { AudioBuffer<float> b (2, 256); MidiBuffer m; auto next = std::chrono::steady_clock::now(); long long n = 0; while (! stop) { h.ppq = (double) n * 256 / 48000 * 130 / 60; n++; const auto t0 = Time::getMillisecondCounterHiRes(); m.clear(); p.processBlock (b, m); const double d = Time::getMillisecondCounterHiRes() - t0; if (d > worst) worst = d; if (d > 5.33) ++late; ++blocks; next += std::chrono::microseconds (5333); std::this_thread::sleep_until (next); } });
+    std::cout << "catalogue: " << p.catalogueSize() << " records" << std::endl; std::thread audio ([&] { AudioBuffer<float> b (2, 256); MidiBuffer m; auto next = std::chrono::steady_clock::now(); long long n = 0; while (! stop) { h.ppq = (double) n * 256 / 48000 * 130 / 60 /* position only */; n++; const auto t0 = Time::getMillisecondCounterHiRes(); m.clear(); p.processBlock (b, m); const double d = Time::getMillisecondCounterHiRes() - t0; if (d > worst) worst = d; if (d > 5.33) ++late; ++blocks; next += std::chrono::microseconds (5333); std::this_thread::sleep_until (next); } });
     MessageManager::getInstance()->runDispatchLoopUntil (300); p.startDigging(); double total = 0, worstWait = 0, worstStretch = 1;
     for (int i = 0; i < 7; ++i)
     {
-        const auto before = p.getInfo().key(); const auto t = Time::getMillisecondCounterHiRes(); p.nextRecord(); while (p.isBusy() && Time::getMillisecondCounterHiRes() - t < 90000) MessageManager::getInstance()->runDispatchLoopUntil (20);
-        const double w = (Time::getMillisecondCounterHiRes() - t) / 1000; const auto n = p.getInfo(); if (n.key().isEmpty() || n.key() == before) { std::cout << "no record: " << p.getStatus() << std::endl; continue; } ++landed; total += w; worstWait = jmax (worstWait, i ? w : 0.0); auto r = p.getRecord(); const double st = faceb::stretchNeeded (r->grid.bpm, 130); worstStretch = jmax (worstStretch, st);
-        std::cout << "next " << i + 1 << ": " << w << " s | " << n.title << " | record " << r->grid.bpm << " bpm, stretch " << roundToInt ((st - 1) * 100) << " % | clip " << n.clipSize / 1000 << " kB | ready ahead " << p.recordsReady() << " | found " << p.stats.found << " no beat " << p.stats.beat << " wrong tempo " << p.stats.tempo << " no sleeve " << p.stats.sleeve << " network " << p.stats.net << " kept " << p.stats.kept << " | avg ms: search " << p.stats.msFind / jmax (1, (int) p.stats.found) << " download+listen " << p.stats.msPrepare / jmax (1, (int) p.stats.found) << " sleeve " << p.stats.msCover / jmax (1, p.stats.kept + p.stats.tempo) << std::endl;
+        static const double songs[] = { 130, 130, 130, 95, 95, 150, 72 }; h.bpm = songs[i]; if (i > 0 && songs[i] != songs[i - 1]) MessageManager::getInstance()->runDispatchLoopUntil (4000); const auto before = p.getInfo().key(); const auto t = Time::getMillisecondCounterHiRes(); p.nextRecord(); while (p.isBusy() && Time::getMillisecondCounterHiRes() - t < 90000) MessageManager::getInstance()->runDispatchLoopUntil (20);
+        const double w = (Time::getMillisecondCounterHiRes() - t) / 1000; const auto n = p.getInfo(); if (n.key().isEmpty() || n.key() == before) { std::cout << "no record: " << p.getStatus() << std::endl; continue; } ++landed; total += w; worstWait = jmax (worstWait, i ? w : 0.0); auto r = p.getRecord(); const double st = faceb::stretchNeeded (r->grid.bpm, h.bpm); worstStretch = jmax (worstStretch, st);
+        std::cout << "next " << i + 1 << " (song at " << h.bpm << "): " << w << " s | " << n.title << " | record " << r->grid.bpm << " bpm, stretch " << roundToInt ((st - 1) * 100) << " % | clip " << n.clipSize / 1000 << " kB | ready ahead " << p.recordsReady() << " | found " << p.stats.found << " no beat " << p.stats.beat << " wrong tempo " << p.stats.tempo << " no sleeve " << p.stats.sleeve << " network " << p.stats.net << " kept " << p.stats.kept << " | avg ms: search " << p.stats.msFind / jmax (1, (int) p.stats.found) << " download+listen " << p.stats.msPrepare / jmax (1, (int) p.stats.found) << " sleeve " << p.stats.msCover / jmax (1, p.stats.kept + p.stats.tempo) << std::endl;
         for (int z = 0; z < 100 && ! Digger::coverFile (n).existsAsFile(); ++z) MessageManager::getInstance()->runDispatchLoopUntil (50); check (Digger::coverFile (n).existsAsFile(), "its own sleeve is here"); if (argv1.isNotEmpty() && i < 3) shot (p, File (argv1).getChildFile ("online_" + String (i + 1) + ".png"), 0);
         p.padDown (i % 5); MessageManager::getInstance()->runDispatchLoopUntil (i < 4 ? 8000 : 2500); p.padUp (i % 5);
         if (argv1.isNotEmpty() && i < 3) { const auto wv = p.exportWav (0); if (wv.existsAsFile()) wv.copyFileTo (File (argv1).getChildFile ("pad_" + String (i + 1) + ".wav")); }
     }
     stop = true; audio.join(); std::cout << "audio: " << blocks << " blocks, " << late << " late, slowest " << worst << " ms (limit 5.33)" << std::endl;
-    check (landed == 7, "seven records landed"); check (worstWait < 5, "after the first one, never long to wait (" + String (worstWait, 1) + " s)"); check (worstStretch < 1.25, "records suit the tempo of the song"); check (late <= blocks / 1000, "the audio keeps up while digging"); return fails;
+    check (landed == 7, "seven records landed"); check (worstWait < 5, "after the first one, never long to wait (" + String (worstWait, 1) + " s)"); check (worstStretch < 1.21, "records suit the tempo of the song"); check (late <= blocks / 1000, "the audio keeps up while digging"); return fails;
+}
+
+// Listens once, gently, to many records (18 seconds each) so the plugin already knows their tempo.
+static int harvest (const File& out, int minutes, int wanted)
+{
+    const auto t0 = Time::getMillisecondCounterHiRes(); const int styles = DigFilter::styles().size(), corners = styles + DigFilter::regions().size() - 1; std::map<String, Digger::Entry> all; CriticalSection cs; std::atomic<int> tried { 0 }, turn { 0 }; std::atomic<bool> full { false };
+    OwnedArray<Digger> diggers; std::vector<int> have ((size_t) corners, 0); std::vector<std::atomic<bool>> dry ((size_t) corners); for (int i = 0; i < corners; ++i) diggers.add (new Digger());
+    auto work = [&]
+    {
+        std::mt19937 g { std::random_device{}() }; const Digger::Stop stop = [&] { return full || Time::getMillisecondCounterHiRes() - t0 > minutes * 60000.0; };
+        while (! stop())
+        {
+            const int c = turn++ % corners; if (dry[(size_t) c]) { bool any = false; for (auto& d : dry) any |= ! d; if (! any) break; continue; }
+            DigFilter f; f.licence = 2; f.style = c < styles ? c : 0; f.region = c < styles ? 0 : c - styles + 1; RecordInfo r; bool wide = false; const auto e = diggers[c]->findNext (f, r, wide, stop); if (wide) { dry[(size_t) c] = true; continue; } if (e.isNotEmpty()) { Thread::sleep (2000); continue; }
+            auto tag = [&] (Digger::Entry& x) { if (c < styles) x.styles |= 1 << c; else x.regions |= 1 << f.region; };
+            { const ScopedLock sl (cs); if (auto it = all.find (r.id); it != all.end()) { tag (it->second); continue; } }
+            if (r.clipSize <= 0) continue; ++tried; MemoryBlock b; if (diggers[c]->fetchPart (r, 0, r.clipSize * 18 / 46, b, stop).isNotEmpty()) continue; faceb::Stereo s; if (! decodeMp3Memory (b, s)) continue; const auto grid = faceb::findGrid (s); if (grid.confidence < 2.1f) continue;
+            Digger::Entry n; n.info = r; n.bpm = grid.bpm; tag (n); const ScopedLock sl (cs); all[r.id] = n; ++have[(size_t) c]; if (all.size() % 250 == 0) std::cout << all.size() << " kept of " << tried << " heard, " << (int) ((Time::getMillisecondCounterHiRes() - t0) / 1000) << " s" << std::endl; if ((int) all.size() >= wanted) full = true;
+        }
+    };
+    std::vector<std::thread> pool; for (int i = 0; i < 4; ++i) pool.emplace_back (work); for (auto& t : pool) t.join();
+    Array<var> a; std::map<int, int> tempi; for (auto& [id, e] : all) { a.add (Digger::toJson (e)); ++tempi[(int) e.bpm / 8 * 8]; } String text ("["); for (int i = 0; i < a.size(); ++i) text << (i ? ",\n" : "\n") << JSON::toString (a[i], true); text << "\n]\n"; out.replaceWithText (text);
+    for (int i = 0; i < corners; ++i) std::cout << (i < styles ? DigFilter::styles()[i] : DigFilter::regions()[i - styles + 1]) << ": " << have[(size_t) i] << std::endl; for (auto& [b, k] : tempi) std::cout << b << "-" << b + 8 << " bpm: " << k << std::endl; std::cout << a.size() << " records in the catalogue" << std::endl; return a.size() > 50 ? 0 : 1;
 }
 
 int main (int argc, char** argv)
 {
-    ScopedJuceInitialiser_GUI gui; if (argc > 1 && String (argv[1]) == "--online") { if (argc > 2) File (argv[2]).createDirectory(); return online (argc > 2 ? String (argv[2]) : String()); }
+    ScopedJuceInitialiser_GUI gui; if (argc > 4 && String (argv[1]) == "--harvest") return harvest (File::getCurrentWorkingDirectory().getChildFile (argv[2]), String (argv[3]).getIntValue(), String (argv[4]).getIntValue()); if (argc > 1 && String (argv[1]) == "--online") { if (argc > 2) File (argv[2]).createDirectory(); return online (argc > 2 ? String (argv[2]) : String()); }
     const File song (File::getCurrentWorkingDirectory().getChildFile (argv[1])), out (File::getCurrentWorkingDirectory().getChildFile (argv[2])); out.createDirectory();
     auto proc = std::make_unique<FaceBProcessor>(); auto& p = *proc; check (p.modelsOk(), "models found"); Head h; p.setPlayHead (&h); p.prepareToPlay (48000, 256); { AudioBuffer<float> b (2, 256); MidiBuffer m; p.processBlock (b, m); }
     shot (p, out.getChildFile ("ui_empty.png"), 0);
@@ -70,6 +94,10 @@ int main (int argc, char** argv)
     // parsing and licences
     check (Digger::licenceAllowed ("http://creativecommons.org/licenses/by/4.0/", 0) && ! Digger::licenceAllowed ("http://creativecommons.org/licenses/by-nc/3.0/", 0) && ! Digger::licenceAllowed ("http://creativecommons.org/licenses/by-sa/3.0/", 0) && ! Digger::licenceAllowed ("http://creativecommons.org/licenses/by-nc-nd/3.0/", 1) && Digger::licenceAllowed ("http://creativecommons.org/publicdomain/zero/1.0/", 0), "licence filter"); check (! Digger::licenceAllowed ("http://creativecommons.org/publicdomain/mark/1.0/", 0), "a public domain tag alone is not trusted");
     { RecordInfo r; r.id = "abc"; std::mt19937 g (1); check (Digger::pickTrack (JSON::parse (R"({"files":[{"name":"a b#1.mp3","format":"VBR MP3","length":"3:20","size":"5000000","title":"Song"},{"name":"x.mp3","format":"64Kbps MP3","length":"200","size":"1"},{"name":"a_spectrogram.png","format":"PNG","source":"original","size":"90000"},{"name":"back.jpg","format":"JPEG","source":"original","size":"90000"},{"name":"Front 1.jpg","format":"JPEG","source":"original","size":"90000"}]})"), r, g) && r.fileUrl == "https://archive.org/download/abc/a%20b%231.mp3", "track choice: " + r.fileUrl); check (r.coverUrl.endsWith ("/Front%201.jpg"), "picks the front sleeve: " + r.coverUrl); RecordInfo bare; bare.id = "x"; check (! Digger::pickTrack (JSON::parse (R"({"files":[{"name":"a.mp3","format":"VBR MP3","length":"200","size":"1"}]})"), bare, g), "records without a sleeve are skipped"); }
+    {
+        Array<var> list; for (int i = 0; i < 60; ++i) { Digger::Entry e; e.info.id = "rec" + String (i); e.info.title = "T"; e.info.licenceUrl = "http://creativecommons.org/licenses/by/3.0/"; e.info.fileUrl = "https://archive.org/download/" + e.info.id + "/a.mp3"; e.info.coverUrl = "https://archive.org/download/" + e.info.id + "/c.jpg"; e.info.fileSize = 4000000; e.info.seconds = 200; e.bpm = 64 + i; e.styles = 2; list.add (Digger::toJson (e)); }
+        const auto f = out.getChildFile ("cat.json"); f.replaceWithText (JSON::toString (var (list), true)); Digger::dataFolder().getChildFile ("heard.txt").deleteFile(); Digger d; d.loadCatalogue (f); std::mt19937 g (3); bool ok = d.catalogueSize() == 60; for (double b : { 70.0, 95.0, 120.0, 140.0, 174.0 }) { RecordInfo r; ok &= d.fromCatalogue ({}, b, r, g) && faceb::stretchNeeded (64 + r.id.substring (3).getIntValue(), b) <= 1.101 && r.clipSize > 0 && r.fileUrl.endsWith ("/a.mp3"); } check (ok, "the catalogue answers with the right tempo for 70, 95, 120, 140 and 174 BPM");
+    }
     // the way it looks, with a pad down
     h.play = true; p.padDown (0); run (p, h, 2.2, {}); p.rechop (6); p.waitUntilIdle (60000); for (int i = 0; i < 200 && ! p.midiReady (6); ++i) Thread::sleep (50); run (p, h, 1.3, {}); shot (p, out.getChildFile ("ui_pads.png"), 0); shot (p, out.getChildFile ("ui_seq.png"), 1); shot (p, out.getChildFile ("ui_crate.png"), 2);
     proc.reset(); std::cout << (fails ? "FAILED " : "ALL OK ") << fails << std::endl; return fails;

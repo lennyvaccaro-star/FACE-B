@@ -155,7 +155,7 @@ void Digger::parseSearch (const var& json, int licence, std::vector<RecordInfo>&
             RecordInfo r; r.id = d["identifier"].toString(); r.licenceUrl = firstOf (d["licenseurl"]);
             if (r.id.isEmpty() || ! licenceAllowed (r.licenceUrl, licence)) continue;
             r.title = firstOf (d["title"]); r.artist = firstOf (d["creator"]); r.year = firstOf (d["year"]); if (r.year.isEmpty()) r.year = firstOf (d["date"]).substring (0, 4); if (r.year.getIntValue() < 1890) r.year = {};
-            r.pageUrl = "https://archive.org/details/" + r.id; out.push_back (r);
+            r.downloads = (int) d["downloads"]; r.pageUrl = "https://archive.org/details/" + r.id; out.push_back (r);
         }
 }
 
@@ -187,6 +187,38 @@ static String findCover (const var& meta)
     return best;
 }
 
+void Digger::chooseClip (RecordInfo& r, std::mt19937& g) // 46 seconds somewhere in the body of the song is all we need
+{
+    r.clipFrom = r.clipSize = 0; r.excerptStart = -1; const double len = r.seconds, want = 46; if (len <= want + 8 || r.fileSize <= 0) return;
+    const double bps = (double) r.fileSize / len, lo = len * 0.12, hi = jmax (lo + 0.1, jmin (len * 0.8, len - 4) - want); r.clipFrom = (int64) ((lo + (hi - lo) * (double) (g() % 1000) / 1000.0) * bps); r.clipSize = (int64) (want * bps);
+}
+
+var Digger::toJson (const Entry& e)
+{
+    Array<var> a; const auto& i = e.info; const auto tail = [&] (const String& u) { return u.fromFirstOccurrenceOf ("/download/" + i.id + "/", false, false); };
+    for (auto& v : std::initializer_list<var> { i.id, i.title, i.artist, i.year, i.licenceUrl, tail (i.fileUrl), tail (i.coverUrl), i.fileSize, roundToInt (i.seconds), i.downloads, std::round (e.bpm * 100) / 100, e.styles, e.regions }) a.add (v); return a;
+}
+void Digger::loadCatalogue (const File& f)
+{
+    const auto j = JSON::parse (f.loadFileAsString()); auto* all = j.getArray(); if (all == nullptr) return;
+    for (auto& v : *all)
+    {
+        if (v.size() < 13) continue; Entry e; auto& i = e.info; i.id = v[0].toString(); i.title = v[1].toString(); i.artist = v[2].toString(); i.year = v[3].toString(); i.licenceUrl = v[4].toString(); const auto base = "https://archive.org/download/" + i.id + "/"; i.fileUrl = base + v[5].toString(); i.coverUrl = base + v[6].toString();
+        i.fileSize = (int64) v[7]; i.seconds = (double) v[8]; i.downloads = (int) v[9]; e.bpm = (double) v[10]; e.styles = (int) v[11]; e.regions = (int) v[12]; i.pageUrl = "https://archive.org/details/" + i.id; if (e.bpm > 30) catalogue.push_back (std::move (e));
+    }
+}
+bool Digger::fromCatalogue (const DigFilter& f, double bpm, RecordInfo& out, std::mt19937& g)
+{
+    const ScopedLock sl (poolLock); const auto memory = dataFolder().getChildFile ("heard.txt"); if (! heardLoaded) { heardLoaded = true; for (auto& l : StringArray::fromLines (memory.loadFileAsString())) if (l.isNotEmpty()) heard.insert (l); }
+    auto suits = [&] (const Entry& e) { const int y = e.info.year.getIntValue(); return (f.style == 0 || (e.styles >> f.style & 1)) && (f.region == 0 || (e.regions >> f.region & 1)) && (f.yearFrom == 0 || (y >= f.yearFrom && y <= f.yearTo)) && (f.fame != 1 || e.info.downloads <= 1500) && (f.fame != 2 || e.info.downloads >= 10000) && licenceAllowed (e.info.licenceUrl, f.licence); };
+    for (double tol : { 1.04, 1.07, 1.10 }) // closest tempi first, whatever the song's tempo is
+    {
+        std::vector<const Entry*> c; for (auto& e : catalogue) if (! heard.count (e.info.id) && (bpm <= 0 || faceb::stretchNeeded (e.bpm, bpm) <= tol) && suits (e)) c.push_back (&e);
+        if (c.size() < (tol < 1.09 ? 5u : 1u)) continue; out = c[g() % c.size()]->info; chooseClip (out, g); heard.insert (out.id); seen.insert (out.id); memory.appendText (out.id + "\n"); return true;
+    }
+    return false; // corner exhausted: the live search takes over
+}
+
 bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng, std::vector<RecordInfo>* siblings)
 {
     const auto cover = findCover (meta); if (cover.isEmpty()) return false; // no sleeve, no dig
@@ -209,8 +241,7 @@ bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng, std::
     auto fill = [&] (const C& p, RecordInfo& to)
     {
         if (p.title.isNotEmpty()) to.title = p.title; if (p.artist.isNotEmpty()) to.artist = p.artist; to.fileUrl = downloadUrl (to.id, p.name); const auto host = meta["d1"].toString(), dir = meta["dir"].toString(); to.direct = host.endsWith (".archive.org") && dir.startsWith ("/") ? "https://" + host + dir + "/" + to.fileUrl.fromFirstOccurrenceOf (to.id + "/", false, false) : String(); to.clipFrom = to.clipSize = 0;
-        // 46 seconds somewhere in the body of the song is all we need
-        const double bps = (double) p.size / p.len, want = 46; if (p.len > want + 8) { const double lo = p.len * 0.12, hi = jmax (lo + 0.1, jmin (p.len * 0.8, p.len - 4) - want); to.clipFrom = (int64) ((lo + (hi - lo) * (double) (rng() % 1000) / 1000.0) * bps); to.clipSize = (int64) (want * bps); }
+        to.fileSize = p.size; to.seconds = p.len; chooseClip (to, rng);
     };
     fill (c[0], r);
     // other songs of the same album cost no extra question to the site
@@ -226,7 +257,7 @@ String Digger::refill (const DigFilter& f, const Stop& stop) // poolLock is held
     auto search = [&] (int page) -> bool
     {
         String u ("https://archive.org/advancedsearch.php?q="); u << URL::addEscapeChars (q, true);
-        for (auto* k : { "identifier", "title", "creator", "year", "date", "licenseurl" }) u << "&fl%5B%5D=" << k;
+        for (auto* k : { "identifier", "title", "creator", "year", "date", "licenseurl", "downloads" }) u << "&fl%5B%5D=" << k;
         u << "&rows=" << rows << "&page=" << page << "&output=json";
         MemoryBlock b; if (! get (URL (u), b, stop, 8000000, error)) return false;
         const auto j = JSON::parse (b.toString()); if (! j.isObject()) { error = "archive.org sent an unreadable answer"; return false; }
