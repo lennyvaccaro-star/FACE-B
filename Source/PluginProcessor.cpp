@@ -157,11 +157,11 @@ void FaceBProcessor::fetchLoop (Thread& t)
         { const ScopedLock sl (basketLock); int n = 0; for (auto& b : basket) n += b->filter == f; wanted &= n < 6; }
         if (! wanted) { t.wait (-1); continue; }
         const Digger::Stop stop = [&] { return t.threadShouldExit() || ! (getFilter() == f); };
-        auto p = fromStash (f); String e; if (! p) { p = std::make_unique<Ready>(); p->filter = f; e = digger.findNext (f, p->info, p->widened, stop); }
+        const auto t1 = Time::getMillisecondCounter(); auto p = fromStash (f); String e; if (! p) { p = std::make_unique<Ready>(); p->filter = f; e = digger.findNext (f, p->info, p->widened, stop); }
         if (e.isNotEmpty()) { if (e != "stopped") { { const ScopedLock sl (basketLock); fetchError = e; } landed.signal(); t.wait (jmin (30000, 1500 << jmin (4, failures++))); } continue; }
-        e = prepare (p->info, p->rec, stop, true, g); if (stop()) continue; if (e.isNotEmpty()) { if (e.startsWith ("No conn") || e.startsWith ("archive.org")) { { const ScopedLock sl (basketLock); fetchError = e; } t.wait (1000); } continue; }
-        failures = 0; const double bpm = targetBpm(), stretch = bpm > 0 ? stretchNeeded (p->rec->grid.bpm, bpm) : 1.0; if (! digger.fetchCover (p->info, stop)) continue;
-        { const ScopedLock sl (basketLock); fetchError = {}; if (stretch <= 1.09 + 0.015 * jmin (6, misses.load())) { misses = 0; basket.push_back (std::move (p)); } else { ++misses; spare.push_back (std::move (p)); if (spare.size() > 3) spare.erase (spare.begin()); } }
+        const auto t2 = Time::getMillisecondCounter(); ++stats.found; stats.msFind += (int) (t2 - t1); e = prepare (p->info, p->rec, stop, true, g); if (stop()) continue; stats.msPrepare += (int) (Time::getMillisecondCounter() - t2); if (e == "no beat") ++stats.beat; else if (e.isNotEmpty()) ++stats.net; if (e.isNotEmpty()) { if (e.startsWith ("No conn") || e.startsWith ("archive.org")) { { const ScopedLock sl (basketLock); fetchError = e; } t.wait (1000); } continue; }
+        failures = 0; const double bpm = targetBpm(), stretch = bpm > 0 ? stretchNeeded (p->rec->grid.bpm, bpm) : 1.0; const auto t3 = Time::getMillisecondCounter(); if (! digger.fetchCover (p->info, stop)) { ++stats.sleeve; continue; } stats.msCover += (int) (Time::getMillisecondCounter() - t3);
+        { const ScopedLock sl (basketLock); fetchError = {}; if (stretch <= 1.09 + 0.015 * jmin (6, misses.load())) { misses = 0; ++stats.kept; basket.push_back (std::move (p)); } else { ++misses; ++stats.tempo; spare.push_back (std::move (p)); if (spare.size() > 3) spare.erase (spare.begin()); } }
         landed.signal(); digThread.notify();
     }
 }

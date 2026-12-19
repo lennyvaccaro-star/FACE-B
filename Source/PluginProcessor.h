@@ -82,6 +82,7 @@ public:
     juce::UndoManager undo;
 
     //== used by tests
+    struct Stats { std::atomic<int> found { 0 }, beat { 0 }, tempo { 0 }, sleeve { 0 }, net { 0 }, kept { 0 }; std::atomic<int> msFind { 0 }, msPrepare { 0 }, msCover { 0 }; } stats;
     bool waitUntilIdle (int ms);
     void setRecordForTest (std::shared_ptr<faceb::Record>, const RecordInfo&);
 
