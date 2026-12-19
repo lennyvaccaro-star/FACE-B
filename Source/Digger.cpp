@@ -154,7 +154,7 @@ void Digger::parseSearch (const var& json, int licence, std::vector<RecordInfo>&
         {
             RecordInfo r; r.id = d["identifier"].toString(); r.licenceUrl = firstOf (d["licenseurl"]);
             if (r.id.isEmpty() || ! licenceAllowed (r.licenceUrl, licence)) continue;
-            r.title = firstOf (d["title"]); r.artist = firstOf (d["creator"]); r.year = firstOf (d["year"]); if (r.year.isEmpty()) r.year = firstOf (d["date"]).substring (0, 4);
+            r.title = firstOf (d["title"]); r.artist = firstOf (d["creator"]); r.year = firstOf (d["year"]); if (r.year.isEmpty()) r.year = firstOf (d["date"]).substring (0, 4); if (r.year.getIntValue() < 1890) r.year = {};
             r.pageUrl = "https://archive.org/details/" + r.id; out.push_back (r);
         }
 }
