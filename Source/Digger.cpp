@@ -75,13 +75,15 @@ const StringArray& DigFilter::regions()  { static const auto a = labels (regionT
 const StringArray& DigFilter::styles()   { static const auto a = labels (styleTerms); return a; }
 const StringArray& DigFilter::fames()    { static const StringArray a { "Hits & obscure", "Obscure", "Well known" }; return a; }
 const StringArray& DigFilter::licences() { static const StringArray a { "OK to sell", "OK to remix", "Every free licence" }; return a; }
-const StringArray& DigFilter::eras()     { static const StringArray a { "Any year", "Before 1960", "1960s", "1970s", "1980s", "1990s", "2000s", "2010s", "2020s" }; return a; }
-void DigFilter::eraRange (int i, int& a, int& b) { static const int r[][2] = { { 0, 0 }, { 1900, 1959 }, { 1960, 1969 }, { 1970, 1979 }, { 1980, 1989 }, { 1990, 1999 }, { 2000, 2009 }, { 2010, 2019 }, { 2020, 2029 } }; i = jlimit (0, 8, i); a = r[i][0]; b = r[i][1]; }
-int DigFilter::eraIndex() const { for (int i = 0; i < 9; ++i) { int a, b; eraRange (i, a, b); if (a == yearFrom && b == yearTo) return i; } return 0; }
+const StringArray& DigFilter::eras()     { static const StringArray a { "Any year", "Before 2005", "2005 to 2009", "2010 to 2014", "2015 to 2019", "2020s" }; return a; }
+void DigFilter::eraRange (int i, int& a, int& b) { static const int r[][2] = { { 0, 0 }, { 1900, 2004 }, { 2005, 2009 }, { 2010, 2014 }, { 2015, 2019 }, { 2020, 2029 } }; i = jlimit (0, 5, i); a = r[i][0]; b = r[i][1]; }
+int DigFilter::eraIndex() const { for (int i = 0; i < 6; ++i) { int a, b; eraRange (i, a, b); if (a == yearFrom && b == yearTo) return i; } return 0; }
 
 String DigFilter::query (int relax) const
 {
-    String q ("mediatype:audio AND licenseurl:*creativecommons*");
+    // only catalogues where artists and netlabels publish their own music: elsewhere anybody can
+    // tag a famous record "public domain", and that would be a trap for whoever samples it
+    String q ("mediatype:audio AND (collection:netlabels OR collection:jamendo-albums OR identifier:jamendo-*) AND licenseurl:*creativecommons*");
     q << " AND subject:(" << styleTerms[jlimit (0, (int) std::size (styleTerms) - 1, style)].query << ")";
     q << " AND NOT collection:(librivoxaudio OR audio_bookspoetry OR audio_podcast OR podcasts OR audio_news OR audio_religion OR radio OR oldtimeradio OR radio-aporee-maps)";
     q << " AND NOT subject:(podcast OR audiobook OR interview OR lecture OR sermon OR speech OR \"field recording\")";
@@ -96,7 +98,8 @@ bool Digger::licenceAllowed (const String& url, int mode)
 {
     const auto u = url.toLowerCase();
     if (! (u.contains ("creativecommons.org") || u.contains ("publicdomain"))) return false;
-    if (u.contains ("publicdomain") || u.contains ("/zero/") || u.contains ("/mark/")) return true;
+    if (u.contains ("/mark/")) return mode == 2;
+    if (u.contains ("publicdomain") || u.contains ("/zero/")) return true;
     const auto kind = u.fromFirstOccurrenceOf ("/licenses/", false, false).upToFirstOccurrenceOf ("/", false, false);
     if (mode == 0) return kind == "by";                       // share-alike would force the licence onto the new song
     if (mode == 1) return kind.isNotEmpty() && ! kind.contains ("nd");
@@ -210,7 +213,7 @@ bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng)
 
 String Digger::findNext (const DigFilter& f, RecordInfo& out, bool& widened, const Stop& stop)
 {
-    String error; widened = false;
+    String error; widened = false; int misses = 0;
     if (! poolValid || ! (poolFilter == f)) { pool.clear(); poolRelax = 0; poolFilter = f; poolValid = true; }
     for (int tries = 0; tries < 40; ++tries)
     {
@@ -227,7 +230,7 @@ String Digger::findNext (const DigFilter& f, RecordInfo& out, bool& widened, con
                 parseSearch (j, f.licence, pool, found); return true;
             };
             int found = 0; constexpr int rows = 200;
-            if (! search (1, rows, found)) return error;
+            if (! search (1, rows, found)) return error; lastFound = found;
             if (found > rows) { pool.clear(); int dummy = 0; const int pages = jmin (found, 9800) / rows + 1; if (! search (1 + (int) (rng() % (unsigned) pages), rows, dummy)) return error; }
             pool.erase (std::remove_if (pool.begin(), pool.end(), [this] (auto& r) { return seen.count (r.id) > 0; }), pool.end());
             std::shuffle (pool.begin(), pool.end(), rng);
@@ -238,6 +241,7 @@ String Digger::findNext (const DigFilter& f, RecordInfo& out, bool& widened, con
         MemoryBlock b; if (! get (URL ("https://archive.org/metadata/" + URL::addEscapeChars (r.id, false)), b, stop, 8000000, error)) { if (error.startsWith ("No conn") || error == "stopped") return error; continue; }
         if (pickTrack (JSON::parse (b.toString()), r, rng)) { out = r; return {}; }
         error = "Nothing playable found, try again";
+        if (++misses % 12 == 0 && poolRelax < 3) { ++poolRelax; pool.clear(); } // too many dead ends: look a little wider
     }
     return error;
 }

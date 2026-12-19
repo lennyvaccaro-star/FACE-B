@@ -52,6 +52,7 @@ public:
     static juce::File dataFolder();
     static bool pickTrack (const juce::var& metadata, RecordInfo& out, std::mt19937& rng);
     static void parseSearch (const juce::var& json, int licenceMode, std::vector<RecordInfo>& out, int& numFound);
+    int lastFound = 0;
 private:
     static bool get (const juce::URL&, juce::MemoryBlock&, const Stop&, juce::int64 maxBytes, juce::String& error);
     std::vector<RecordInfo> pool; DigFilter poolFilter; int poolRelax = 0; bool poolValid = false;
