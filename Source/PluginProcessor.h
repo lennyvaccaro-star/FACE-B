@@ -36,6 +36,8 @@ public:
 
     //== things the editor does (message thread)
     void nextRecord();
+    void startDigging() { digging = true; wakeFetchers(); }   // fills the basket ahead of time
+    int recordsReady() const;
     void previousRecord();
     void loadFile (const juce::File&);
     void loadRecord (const RecordInfo&);
@@ -86,10 +88,14 @@ public:
 private:
     struct DigThread : juce::Thread { FaceBProcessor& p; DigThread (FaceBProcessor& o) : Thread ("FACE B digging"), p (o) {} void run() override { p.digLoop(); } } digThread { *this };
     struct RenderThread : juce::Thread { FaceBProcessor& p; RenderThread (FaceBProcessor& o) : Thread ("FACE B cutting"), p (o) {} void run() override { p.renderLoop(); } } renderThread { *this };
+    struct Fetcher : juce::Thread { FaceBProcessor& p; Fetcher (FaceBProcessor& o) : Thread ("FACE B fetching"), p (o) {} void run() override { p.fetchLoop (*this); } };
+    juce::OwnedArray<Fetcher> fetchers; void fetchLoop (juce::Thread&); void wakeFetchers() { for (auto* f : fetchers) f->notify(); }
+    double targetBpm() const { return *pSync > 0.5f && hostBpm > 20 ? hostBpm.load() : 0.0; }
     void digLoop();
     void renderLoop();
     void timerCallback() override;
-    juce::String analyse (RecordInfo&, std::shared_ptr<faceb::Record>&, const Digger::Stop&, bool strict);
+    juce::String prepare (RecordInfo&, std::shared_ptr<faceb::Record>&, const Digger::Stop&, bool strict, std::mt19937&);   // sound + tempo
+    bool split (RecordInfo&, faceb::Record&, const Digger::Stop&, bool background, std::mt19937&);                            // stems + key + chops
     void publish (std::shared_ptr<faceb::Record>, const RecordInfo&, bool addToHistory);
     void setStatus (const juce::String& s) { { const juce::ScopedLock sl (lock); status = s; } sendChangeMessage(); }
     void markDirty() { ++renderGeneration; renderThread.notify(); }
@@ -109,17 +115,18 @@ private:
 
     // dig thread orders
     enum class Order { none, next, load }; Order order = Order::none; RecordInfo toLoad; bool loadIsHistory = false; std::atomic<int> orderId { 0 };
-    struct Ready { std::shared_ptr<faceb::Record> rec; RecordInfo info; DigFilter filter; bool widened = false; }; std::unique_ptr<Ready> prefetched;
+    struct Ready { std::shared_ptr<faceb::Record> rec; RecordInfo info; DigFilter filter; bool widened = false, split = false; };
+    std::vector<std::unique_ptr<Ready>> basket, spare; juce::CriticalSection basketLock; juce::String fetchError; std::atomic<int> misses { 0 }; std::atomic<bool> digging { false }; juce::WaitableEvent landed;
     std::atomic<float> progress { 0 }; std::atomic<bool> busy { false };
 
     std::atomic<bool> resetMutes { false }; int lastMask = -1;
     // rendering
-    std::atomic<int> renderGeneration { 0 }, renderedGeneration { -1 }; faceb::RenderSettings lastSettings;
+    std::atomic<int> renderGeneration { 0 }, renderedGeneration { -1 }; faceb::RenderSettings lastSettings, pending; int steady = 0;
     mutable juce::SpinLock soundLock; std::array<PadSound::Ptr, faceb::numPads> sounds; juce::ReferenceCountedArray<PadSound> graveyard;
     struct MidiCache { int gen = -1; int mask = -1; std::vector<faceb::MidiNote> notes; }; std::array<MidiCache, faceb::numPads> midiCache; mutable juce::CriticalSection midiLock;
 
     // audio thread
-    struct Voice { PadSound::Ptr sound; double pos = 0; bool on = false, held = false; float gain = 0; int wait = 0; std::array<float, 4> stemGain {}; };
+    struct Voice { PadSound::Ptr sound, old; double pos = 0, oldPos = 0; float oldGain = 0; bool on = false, held = false; float gain = 0; int wait = 0; std::array<float, 4> stemGain {}; };
     void startPad (int pad, int offset, double ppqAtOffset, bool playing, bool choke);
     void stopPad (int pad);
     void renderVoices (juce::AudioBuffer<float>&, int start, int n);

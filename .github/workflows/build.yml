@@ -11,16 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure (Apple Silicon + Intel)
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DFACEB_TESTS=ON
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
       - name: Build
-        run: cmake --build build --target FaceB_VST3 FaceB_AU faceb_host_test -j 4
-      - name: Dig real records on archive.org
-        run: |
-          T=$(find build -name faceb_host_test -type f -path '*artefacts*' | head -1)
-          FACEB_MODELS="$PWD/Resources/models.fbw" "$T" --online shots
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: { name: screenshots, path: shots }
+        run: cmake --build build --target FaceB_VST3 FaceB_AU -j 4
       - name: Package
         run: |
           set -e
@@ -39,6 +32,20 @@ jobs:
           pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --timeout-ms 120000 --validate "$PWD/dist/FACE B/FACE B.vst3"
       - uses: actions/upload-artifact@v4
         with: { name: FACE-B-macOS, path: dist/FACE-B-macOS.zip }
+  listen: # the plugin at work on a real Apple Silicon Mac
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DFACEB_TESTS=ON && cmake --build build --target faceb_host_test faceb_purity -j 4
+      - name: Purity of the sound
+        run: $(find build -name faceb_purity -type f | head -1)
+      - name: Dig real records on archive.org at 130 BPM
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu
+          FACEB_MODELS="$PWD/Resources/models.fbw" "$(find build -name faceb_host_test -type f -path '*artefacts*' | head -1)" --online shots
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: screenshots, path: shots }
   windows:
     runs-on: windows-2022
     steps:
@@ -65,7 +72,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: FACE-B-Windows, path: dist/FACE-B-Windows.zip }
   draft:
-    needs: [ mac, windows ]
+    needs: [ mac, windows, listen ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -79,3 +86,4 @@ jobs:
           files: |
             out/*.zip
             out/*.png
+            out/*.wav

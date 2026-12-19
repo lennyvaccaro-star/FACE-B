@@ -37,7 +37,7 @@ ValueTree RecordInfo::toTree() const
 {
     ValueTree t ("RECORD");
     t.setProperty ("id", id, nullptr).setProperty ("title", title, nullptr).setProperty ("artist", artist, nullptr).setProperty ("year", year, nullptr)
-     .setProperty ("licence", licenceUrl, nullptr).setProperty ("page", pageUrl, nullptr).setProperty ("file", fileUrl, nullptr).setProperty ("path", localPath, nullptr).setProperty ("cover", coverUrl, nullptr).setProperty ("start", excerptStart, nullptr);
+     .setProperty ("licence", licenceUrl, nullptr).setProperty ("page", pageUrl, nullptr).setProperty ("file", fileUrl, nullptr).setProperty ("path", localPath, nullptr).setProperty ("cover", coverUrl, nullptr).setProperty ("start", excerptStart, nullptr).setProperty ("cf", clipFrom, nullptr).setProperty ("cs", clipSize, nullptr);
     if (hasChops) for (auto& c : chops)
     {
         ValueTree k ("CHOP"); k.setProperty ("b", c.startBeat, nullptr).setProperty ("o", c.startOffset, nullptr).setProperty ("l", c.beats, nullptr).setProperty ("k", c.kind, nullptr).setProperty ("v", c.vox, nullptr).setProperty ("r", c.reverse, nullptr);
@@ -48,7 +48,7 @@ ValueTree RecordInfo::toTree() const
 RecordInfo RecordInfo::fromTree (const ValueTree& t)
 {
     RecordInfo r; r.id = t["id"].toString(); r.title = t["title"].toString(); r.artist = t["artist"].toString(); r.year = t["year"].toString();
-    r.licenceUrl = t["licence"].toString(); r.pageUrl = t["page"].toString(); r.fileUrl = t["file"].toString(); r.localPath = t["path"].toString(); r.coverUrl = t["cover"].toString(); r.excerptStart = t.getProperty ("start", -1.0);
+    r.licenceUrl = t["licence"].toString(); r.pageUrl = t["page"].toString(); r.fileUrl = t["file"].toString(); r.localPath = t["path"].toString(); r.coverUrl = t["cover"].toString(); r.excerptStart = t.getProperty ("start", -1.0); r.clipFrom = (int64) t.getProperty ("cf", 0); r.clipSize = (int64) t.getProperty ("cs", 0);
     if (t.getNumChildren() == faceb::numPads)
     {
         r.hasChops = true;
@@ -118,13 +118,13 @@ File Digger::dataFolder()
 }
 File Digger::cacheFolder() { auto f = dataFolder().getChildFile ("cache"); f.createDirectory(); return f; }
 
-bool Digger::get (const URL& url, MemoryBlock& out, const Stop& stop, int64 maxBytes, String& error)
+bool Digger::get (const URL& url, MemoryBlock& out, const Stop& stop, int64 maxBytes, String& error, const String& range)
 {
     for (int attempt = 0; attempt < 2; ++attempt)
     {
         int status = 0;
         auto s = url.createInputStream (URL::InputStreamOptions (URL::ParameterHandling::inAddress).withConnectionTimeoutMs (12000).withNumRedirectsToFollow (6).withStatusCode (&status)
-                                        .withExtraHeaders ("User-Agent: FACE-B/1.0 (audio plugin; https://github.com/lennyvaccaro-star)\r\nAccept: */*")
+                                        .withExtraHeaders (String ("User-Agent: FACE-B/1.0 (audio plugin; https://github.com/lennyvaccaro-star)\r\nAccept: */*") + (range.isEmpty() ? String() : "\r\nRange: " + range))
                                         .withProgressCallback ([stop] (int, int) { return ! stop(); }));
         if (stop()) { error = "stopped"; return false; }
         if (s != nullptr && (status == 0 || (status >= 200 && status < 300)))
@@ -191,7 +191,7 @@ bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng)
 {
     const auto cover = findCover (meta); if (cover.isEmpty()) return false; // no sleeve, no dig
     r.coverUrl = downloadUrl (r.id, cover);
-    struct C { String name, title, artist; int rank; }; std::vector<C> c; int best = 99;
+    struct C { String name, title, artist; int rank; int64 size; double len; }; std::vector<C> c; int best = 99;
     if (auto* files = meta["files"].getArray())
         for (auto& f : *files)
         {
@@ -199,8 +199,9 @@ bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng)
             if (! name.endsWithIgnoreCase (".mp3") || f["private"].toString() == "true") continue;
             const double len = lengthSeconds (f["length"].toString()); const auto size = f["size"].toString().getLargeIntValue();
             if (len < 40 || len > 900 || size > 40000000) continue;
-            const int rank = fmt.contains ("vbr") ? 0 : fmt.contains ("64kbps") ? 2 : 1; best = jmin (best, rank);
-            c.push_back ({ name, f["title"].toString(), f["artist"].toString().isNotEmpty() ? f["artist"].toString() : f["creator"].toString(), rank });
+            const double kbps = (double) size * 8 / 1000 / len; if (kbps < 150 || kbps > 340 || fmt.contains ("64kb")) continue; // thin MP3s sound crushed
+            const int rank = kbps >= 220 ? 0 : 1; best = jmin (best, rank);
+            c.push_back ({ name, f["title"].toString(), f["artist"].toString().isNotEmpty() ? f["artist"].toString() : f["creator"].toString(), rank, size, len });
         }
     c.erase (std::remove_if (c.begin(), c.end(), [best] (const C& x) { return x.rank != best; }), c.end());
     if (c.empty()) return false;
@@ -208,42 +209,65 @@ bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng)
     if (p.title.isNotEmpty()) r.title = p.title;
     if (p.artist.isNotEmpty()) r.artist = p.artist;
     r.fileUrl = downloadUrl (r.id, p.name);
+    // 46 seconds somewhere in the body of the song is all we need
+    const double bps = (double) p.size / p.len, want = 46; if (p.len > want + 8) { const double lo = p.len * 0.12, hi = jmax (lo + 0.1, jmin (p.len * 0.8, p.len - 4) - want); r.clipFrom = (int64) ((lo + (hi - lo) * (double) (rng() % 1000) / 1000.0) * bps); r.clipSize = (int64) (want * bps); }
     return true;
+}
+
+File Digger::poolFile (const String& q) { return cacheFolder().getChildFile ("search_" + String::toHexString (q.hashCode64()) + ".json"); }
+
+String Digger::refill (const DigFilter& f, const Stop& stop) // poolLock is held
+{
+    const auto q = f.query (poolRelax); const auto file = poolFile (q); constexpr int rows = 150; String error; int found = 0, dummy = 0;
+    auto search = [&] (int page) -> bool
+    {
+        String u ("https://archive.org/advancedsearch.php?q="); u << URL::addEscapeChars (q, true);
+        for (auto* k : { "identifier", "title", "creator", "year", "date", "licenseurl" }) u << "&fl%5B%5D=" << k;
+        u << "&rows=" << rows << "&page=" << page << "&output=json";
+        MemoryBlock b; if (! get (URL (u), b, stop, 8000000, error)) return false;
+        const auto j = JSON::parse (b.toString()); if (! j.isObject()) { error = "archive.org sent an unreadable answer"; return false; }
+        parseSearch (j, f.licence, pool, found); file.replaceWithData (b.getData(), b.getSize()); return true;
+    };
+    auto clean = [&] { pool.erase (std::remove_if (pool.begin(), pool.end(), [this] (auto& r) { return seen.count (r.id) > 0; }), pool.end()); std::shuffle (pool.begin(), pool.end(), rng); };
+    // the last search is remembered: the first dig of the day starts at once
+    if (file.existsAsFile() && Time::getCurrentTime() - file.getLastModificationTime() < RelativeTime::days (10))
+    {
+        parseSearch (JSON::parse (file.loadFileAsString()), f.licence, pool, found); clean(); lastFound = found;
+        if (pool.size() > 8) return {};
+        pool.clear(); if (found > rows && search (1 + (int) (rng() % (unsigned) (jmin (found, 9800) / rows + 1)))) { clean(); if (! pool.empty()) return {}; }
+    }
+    pool.clear(); if (! search (1)) return error; lastFound = found;
+    if (found > rows * 2) { pool.clear(); if (! search (1 + (int) (rng() % (unsigned) (jmin (found, 9800) / rows + 1)))) return error; }
+    ignoreUnused (dummy); clean(); return {};
 }
 
 String Digger::findNext (const DigFilter& f, RecordInfo& out, bool& widened, const Stop& stop)
 {
-    String error; widened = false; int misses = 0;
-    if (! poolValid || ! (poolFilter == f)) { pool.clear(); poolRelax = 0; poolFilter = f; poolValid = true; }
+    String error ("Nothing in this corner, try other filters"); widened = false;
     for (int tries = 0; tries < 40; ++tries)
     {
-        if (stop()) return "stopped";
-        if (pool.empty())
+        if (stop()) return "stopped"; RecordInfo r; std::mt19937 local;
         {
-            auto search = [&] (int page, int rows, int& found) -> bool
-            {
-                String u ("https://archive.org/advancedsearch.php?q="); u << URL::addEscapeChars (f.query (poolRelax), true);
-                for (auto* k : { "identifier", "title", "creator", "year", "date", "licenseurl" }) u << "&fl%5B%5D=" << k;
-                u << "&rows=" << rows << "&page=" << page << "&output=json";
-                MemoryBlock b; if (! get (URL (u), b, stop, 8000000, error)) return false;
-                const auto j = JSON::parse (b.toString()); if (! j.isObject()) { error = "archive.org sent an unreadable answer"; return false; }
-                parseSearch (j, f.licence, pool, found); return true;
-            };
-            int found = 0; constexpr int rows = 200;
-            if (! search (1, rows, found)) return error; lastFound = found;
-            if (found > rows) { pool.clear(); int dummy = 0; const int pages = jmin (found, 9800) / rows + 1; if (! search (1 + (int) (rng() % (unsigned) pages), rows, dummy)) return error; }
-            pool.erase (std::remove_if (pool.begin(), pool.end(), [this] (auto& r) { return seen.count (r.id) > 0; }), pool.end());
-            std::shuffle (pool.begin(), pool.end(), rng);
-            if (pool.empty()) { if (poolRelax < 3 && tries % 2 == 1) ++poolRelax; error = "Nothing in this corner, try other filters"; continue; }
+            const ScopedLock sl (poolLock);
+            if (! poolValid || ! (poolFilter == f)) { pool.clear(); poolRelax = 0; poolFilter = f; poolValid = true; }
+            if (pool.empty()) { const auto e = refill (f, stop); if (e.isNotEmpty()) return e; if (pool.empty()) { if (poolRelax < 3) { ++poolRelax; continue; } return error; } }
+            if (tries > 0 && tries % 12 == 0 && poolRelax < 3) { ++poolRelax; pool.clear(); continue; } // too many dead ends: look a little wider
+            widened = poolRelax > 0; r = pool.back(); pool.pop_back(); seen.insert (r.id); local.seed (rng());
         }
-        widened = poolRelax > 0;
-        auto r = pool.back(); pool.pop_back(); seen.insert (r.id);
         MemoryBlock b; if (! get (URL ("https://archive.org/metadata/" + URL::addEscapeChars (r.id, false)), b, stop, 8000000, error)) { if (error.startsWith ("No conn") || error == "stopped") return error; continue; }
-        if (pickTrack (JSON::parse (b.toString()), r, rng)) { out = r; return {}; }
+        if (pickTrack (JSON::parse (b.toString()), r, local)) { out = r; return {}; }
         error = "Nothing playable found, try again";
-        if (++misses % 12 == 0 && poolRelax < 3) { ++poolRelax; pool.clear(); } // too many dead ends: look a little wider
     }
     return error;
+}
+
+// index of the first real MP3 frame: two headers in a row that agree
+static size_t firstFrame (const uint8* d, size_t n)
+{
+    static const int br[] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 }, sr[] = { 44100, 48000, 32000, 0 };
+    auto len = [&] (size_t i) -> size_t { if (i + 4 > n || d[i] != 0xff || (d[i + 1] & 0xfe) != 0xfa) return 0; const int b = br[d[i + 2] >> 4], s = sr[(d[i + 2] >> 2) & 3]; return b == 0 || s == 0 ? 0 : (size_t) (144000 * b / s + ((d[i + 2] >> 1) & 1)); };
+    for (size_t i = 0; i + 8000 < n && i < 60000; ++i) if (const auto a = len (i)) if (const auto c = len (i + a)) if (len (i + a + c)) return i;
+    return 0;
 }
 
 File Digger::coverFile (const RecordInfo& r) { return cacheFolder().getChildFile ("sleeve_" + String::toHexString ((r.isLocal() ? r.localPath : r.coverUrl).hashCode64()) + ".img"); }
@@ -273,30 +297,59 @@ void Digger::saveEmbeddedCover (const File& audio, const RecordInfo& r)
 String Digger::fetch (const RecordInfo& r, File& out, const Stop& stop)
 {
     if (r.isLocal()) { out = File (r.localPath); return out.existsAsFile() ? String() : "File not found: " + out.getFileName(); }
-    out = cacheFolder().getChildFile (String::toHexString (r.fileUrl.hashCode64()) + ".mp3");
+    out = cacheFolder().getChildFile (String::toHexString ((r.fileUrl + String (r.clipFrom)).hashCode64()) + ".mp3");
     if (out.existsAsFile() && out.getSize() > 10000) { out.setLastAccessTime (Time::getCurrentTime()); return {}; }
-    MemoryBlock b; String error; if (! get (URL (r.fileUrl), b, stop, 45000000, error)) return error;
-    if (! out.replaceWithData (b.getData(), b.getSize())) return "Cannot write to disk";
+    MemoryBlock b; String error; const bool part = r.clipSize > 0;
+    if (! get (URL (r.fileUrl), b, stop, part ? r.clipSize : 45000000, error, part ? "bytes=" + String (r.clipFrom) + "-" + String (r.clipFrom + r.clipSize - 1) : String())) return error;
+    const size_t skip = part ? firstFrame (static_cast<const uint8*> (b.getData()), b.getSize()) : 0;
+    const auto tmp = out.getSiblingFile (out.getFileName() + String::toHexString (Random::getSystemRandom().nextInt())); if (! tmp.replaceWithData (static_cast<const char*> (b.getData()) + skip, b.getSize() - skip) || ! tmp.moveFileTo (out)) return "Cannot write to disk";
     // keep the cache under ~1.5 GB
     auto files = cacheFolder().findChildFiles (File::findFiles, false, "*.mp3"); int64 total = 0; for (auto& x : files) total += x.getSize();
     if (total > 1500000000) { std::sort (files.begin(), files.end(), [] (auto& a, auto& c) { return a.getLastAccessTime() < c.getLastAccessTime(); }); for (auto& x : files) { if (total < 1200000000) break; if (x == out) continue; total -= x.getSize(); x.deleteFile(); } }
     return {};
 }
 
+#define MINIMP3_IMPLEMENTATION
+#define MINIMP3_FLOAT_OUTPUT
+#if defined(__GNUC__)
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wconversion"
+ #pragma GCC diagnostic ignored "-Wsign-conversion"
+#endif
+#include "minimp3.h"
+#if defined(__GNUC__)
+ #pragma GCC diagnostic pop
+#endif
+
+// one decoder for every platform: what is tested is what people hear
+static double decodeMp3 (const File& f, AudioBuffer<float>& out, double maxSeconds)
+{
+    MemoryBlock b; if (! f.loadFileAsData (b)) return 0; const auto* d = static_cast<const uint8*> (b.getData()); int left = (int) b.getSize(), rate = 0, n = 0; auto dec = std::make_unique<mp3dec_t>(); mp3dec_init (dec.get()); std::vector<float> pcm (MINIMP3_MAX_SAMPLES_PER_FRAME); std::array<std::vector<float>, 2> ch;
+    if (left > 10 && std::memcmp (d, "ID3", 3) == 0) { const int skip = jmin (left, 10 + ((d[6] & 127) << 21 | (d[7] & 127) << 14 | (d[8] & 127) << 7 | (d[9] & 127))); d += skip; left -= skip; }
+    while (left > 0)
+    {
+        mp3dec_frame_info_t i; const int got = mp3dec_decode_frame (dec.get(), d, left, pcm.data(), &i); if (i.frame_bytes <= 0) break; d += i.frame_bytes; left -= i.frame_bytes; if (got <= 0) continue;
+        if (rate == 0) rate = i.hz; if (i.hz != rate) continue; for (int k = 0; k < got; ++k) { ch[0].push_back (pcm[(size_t) (k * i.channels)]); ch[1].push_back (pcm[(size_t) (k * i.channels + i.channels - 1)]); }
+        n += got; if (n > maxSeconds * rate) break;
+    }
+    if (n == 0) return 0; out.setSize (2, n + 64); out.clear(); for (int c = 0; c < 2; ++c) out.copyFrom (c, 0, ch[(size_t) c].data(), n); return rate;
+}
+
 bool decodeAudio (const File& file, faceb::Stereo& out, double maxSeconds, String& error)
 {
-    AudioFormatManager fm; fm.registerBasicFormats();
-    std::unique_ptr<AudioFormatReader> r (fm.createReaderFor (file));
-    if (r == nullptr || r->sampleRate < 8000 || r->lengthInSamples < (int64) (r->sampleRate * 4)) { error = r == nullptr ? "This file cannot be read" : "This sound is too short"; return false; }
-    const int n = (int) jmin ((double) r->lengthInSamples, maxSeconds * r->sampleRate);
-    AudioBuffer<float> b (2, n + 8); b.clear(); r->read (&b, 0, n, 0, true, true);
-    if (r->numChannels == 1) b.copyFrom (1, 0, b, 0, 0, n);
-    const double ratio = r->sampleRate / faceb::kRate; const int m = (int) (n / ratio);
+    AudioBuffer<float> b; double rate = file.hasFileExtension ("mp3") ? decodeMp3 (file, b, maxSeconds) : 0; int n = b.getNumSamples() - 64;
+    if (rate <= 0)
+    {
+        AudioFormatManager fm; fm.registerBasicFormats(); std::unique_ptr<AudioFormatReader> r (fm.createReaderFor (file)); if (r == nullptr || r->sampleRate < 8000) { error = "This file cannot be read"; return false; }
+        rate = r->sampleRate; n = (int) jmin ((double) r->lengthInSamples, maxSeconds * rate); b.setSize (2, n + 64); b.clear(); r->read (&b, 0, n, 0, true, true); if (r->numChannels == 1) b.copyFrom (1, 0, b, 0, 0, n);
+    }
+    if (n < rate * 4) { error = "This sound is too short"; return false; }
+    const double ratio = rate / faceb::kRate; const int m = (int) (n / ratio);
     for (int c = 0; c < 2; ++c)
     {
         auto& o = out[(size_t) c];
         if (std::abs (ratio - 1) < 1e-9) o.assign (b.getReadPointer (c), b.getReadPointer (c) + n);
-        else { o.resize ((size_t) m); WindowedSincInterpolator w; w.process (ratio, b.getReadPointer (c), o.data(), m, n, 0); }
+        else { std::vector<float> in (b.getReadPointer (c), b.getReadPointer (c) + n); faceb::resample (in, o, ratio, m); }
     }
     float pk = 0; for (auto& c : out) for (auto v : c) pk = jmax (pk, std::abs (v));
     if (pk < 1e-3f) { error = "This sound is silent"; return false; }

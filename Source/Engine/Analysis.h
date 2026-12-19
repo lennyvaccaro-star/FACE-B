@@ -64,6 +64,8 @@ struct RenderedPad               // the four stems, stretched, ready to loop
 
 // how many DAW beats one record beat is worth (0.5, 1 or 2), to keep stretching gentle
 double beatFactor (double recordBpm, double targetBpm);
+double stretchNeeded (double recordBpm, double targetBpm); // 1 = none, 1.1 = 10 %
+void resample (const std::vector<float>& in, std::vector<float>& out, double step, int length);
 RenderedPad renderPad (const Record& r, const Chop& c, const RenderSettings& s);
 
 struct DrumHit { float beat; int note; float velocity; };

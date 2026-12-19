@@ -10,6 +10,7 @@ struct RecordInfo
 {
     juce::String id, title, artist, year, licenceUrl, pageUrl, fileUrl, localPath, coverUrl;
     double excerptStart = -1;
+    juce::int64 clipFrom = 0, clipSize = 0;   // only this part of the MP3 is downloaded (0 = all of it)
     std::array<faceb::Chop, faceb::numPads> chops;
     bool hasChops = false;
 
@@ -40,7 +41,7 @@ class Digger
 {
 public:
     using Stop = std::function<bool()>;
-    // finds one random playable record and downloads it ; empty error = ok
+    // finds one random playable record ; empty error = ok ; may be called from several threads
     juce::String findNext (const DigFilter&, RecordInfo& out, bool& widened, const Stop&);
     juce::String fetch (const RecordInfo&, juce::File& out, const Stop&);
 
@@ -54,8 +55,9 @@ public:
     static void parseSearch (const juce::var& json, int licenceMode, std::vector<RecordInfo>& out, int& numFound);
     int lastFound = 0;
 private:
-    static bool get (const juce::URL&, juce::MemoryBlock&, const Stop&, juce::int64 maxBytes, juce::String& error);
-    std::vector<RecordInfo> pool; DigFilter poolFilter; int poolRelax = 0; bool poolValid = false;
+    static bool get (const juce::URL&, juce::MemoryBlock&, const Stop&, juce::int64 maxBytes, juce::String& error, const juce::String& range = {});
+    juce::String refill (const DigFilter&, const Stop&); static juce::File poolFile (const juce::String& query);
+    juce::CriticalSection poolLock; std::vector<RecordInfo> pool; DigFilter poolFilter; int poolRelax = 0; bool poolValid = false;
     std::set<juce::String> seen;
     std::mt19937 rng { std::random_device{}() };
 };

@@ -263,7 +263,7 @@ g.setColour (Colour (0xff3a2012)); g.fillRect (24, 162, 416, 300); // inside of 
 //==============================================================================
 FaceBEditor::FaceBEditor (FaceBProcessor& p) : AudioProcessorEditor (p), proc (p)
 {
-    setLookAndFeel (&look); canvas = std::make_unique<Canvas> (p, [this] (int t) { showTab (t); }); addAndMakeVisible (*canvas); setResizable (true, true); getConstrainer()->setFixedAspectRatio ((double) Canvas::W / Canvas::H); setResizeLimits (756, 518, 2160, 1480); setSize (Canvas::W, Canvas::H);
+    setLookAndFeel (&look); canvas = std::make_unique<Canvas> (p, [this] (int t) { showTab (t); }); addAndMakeVisible (*canvas); setResizable (true, true); getConstrainer()->setFixedAspectRatio ((double) Canvas::W / Canvas::H); setResizeLimits (756, 518, 2160, 1480); setSize (Canvas::W, Canvas::H); p.startDigging();
 }
 FaceBEditor::~FaceBEditor() { canvas.reset(); setLookAndFeel (nullptr); }
 void FaceBEditor::paint (Graphics& g) { g.fillAll (col::woodDark); }

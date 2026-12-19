@@ -16,8 +16,27 @@
 #endif
 #include "signalsmith-linear/fft.h"
 
+#if defined(__APPLE__)
+ #include <pthread/qos.h>
+#elif defined(_WIN32)
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+#endif
+
 namespace faceb
 {
+void politeThread (bool background) // the DAW's audio always comes first
+{
+   #if defined(__APPLE__)
+    pthread_set_qos_class_self_np (background ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);
+   #elif defined(_WIN32)
+    SetThreadPriority (GetCurrentThread(), background ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+   #else
+    (void) background;
+   #endif
+}
 // C = A(m,k) * B(k,n), row major ; transB: B is (n,k)
 static void gemm (int m, int n, int k, const float* A, const float* B, float* C, bool transB)
 {
@@ -169,7 +188,7 @@ void Models::unet (const std::string& s, const std::vector<float>& mag, std::vec
     for (size_t i = 0; i < out.size(); ++i) out[i] = h.d[i] * mag[i];
 }
 
-bool Models::separate (const Stereo& in, Stems& out, const std::atomic<bool>* cancel, std::function<void (float)> progress, bool fullBand) const
+bool Models::separate (const Stereo& in, Stems& out, const std::atomic<bool>* cancel, std::function<void (float)> progress, bool fullBand, bool background) const
 {
     constexpr int N = 4096, hop = 1024, bins = N / 2 + 1, F = 1024, T = 512;
     using C = std::complex<float>;
@@ -207,6 +226,7 @@ bool Models::separate (const Stereo& in, Stems& out, const std::atomic<bool>* ca
     const int jobs = segs * 4;
     auto worker = [&]
     {
+        politeThread (background);
         std::vector<float> mag ((size_t) T * F * 2), o;
         for (int j; (j = next++) < jobs;)
         {
@@ -224,7 +244,7 @@ bool Models::separate (const Stereo& in, Stems& out, const std::atomic<bool>* ca
     };
     {
         std::vector<std::thread> pool;
-        const int nThreads = std::clamp ((int) std::thread::hardware_concurrency() - 1, 1, 4);
+        const int nThreads = background ? std::clamp ((int) std::thread::hardware_concurrency() / 4, 1, 2) : std::clamp ((int) std::thread::hardware_concurrency() / 2, 1, 4);
         for (int i = 1; i < nThreads; ++i) pool.emplace_back (worker);
         worker();
         for (auto& th : pool) th.join();
@@ -234,6 +254,7 @@ bool Models::separate (const Stereo& in, Stems& out, const std::atomic<bool>* ca
     // soft masks, then back to audio
     auto render = [&] (int st)
     {
+        politeThread (background);
         signalsmith::linear::RealFFT<float> fft (N);
         std::vector<float> buf (N); std::vector<C> fr (N / 2 + 1);
         for (int c = 0; c < 2; ++c)

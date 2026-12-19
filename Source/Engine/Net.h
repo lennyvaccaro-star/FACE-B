@@ -17,6 +17,8 @@ using Stems  = std::array<Stereo, 4>; // vocals, drums, bass, music
 
 struct Note { float start, end; int pitch; float velocity; }; // seconds
 
+void politeThread (bool background);
+
 class Models
 {
 public:
@@ -26,7 +28,7 @@ public:
     // 44.1 kHz stereo in. The four stems always add back up to the input.
     // progress gets 0..1 ; returns false if cancelled
     bool separate (const Stereo& in, Stems& out, const std::atomic<bool>* cancel = nullptr,
-                   std::function<void (float)> progress = {}, bool fullBand = true) const;
+                   std::function<void (float)> progress = {}, bool fullBand = true, bool background = false) const;
 
     // 22.05 kHz mono in
     std::vector<Note> transcribe (const std::vector<float>& mono, float minNoteSeconds = 0.09f) const;

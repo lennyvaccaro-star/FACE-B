@@ -337,7 +337,8 @@ void rechop (Record& r, int pad, std::mt19937& rng)
 }
 
 //==============================================================================
-double beatFactor (double rec, double target) { double f = 1; const double r = target / rec; if (r > 1.45) f = 2; else if (r < 0.69) f = 0.5; return f; }
+double beatFactor (double rec, double target) { double f = 1; const double r = target / rec; if (r > 1.41421) f = 2; else if (r < 0.70711) f = 0.5; return f; }
+double stretchNeeded (double rec, double target) { const double q = std::abs (std::log2 (target / (rec * beatFactor (rec, target)))); return std::pow (2.0, q); }
 
 static double beatPos (const Grid& g, double b)
 {
@@ -346,13 +347,32 @@ static double beatPos (const Grid& g, double b)
     return g.beats[(size_t) i] + (b - i) * (g.beats[(size_t) i + 1] - g.beats[(size_t) i]);
 }
 
-static float hermite (const std::vector<float>& x, double p)
+// 32-point windowed sinc, so resampling adds no digital fizz on top of the record.
+// step = input samples per output sample ; above 1 the filter closes to avoid aliasing
+struct Sinc
 {
-    const auto i = (long) std::floor (p); const float f = (float) (p - (double) i); const long n = (long) x.size();
-    auto g = [&] (long k) { return k >= 0 && k < n ? x[(size_t) k] : 0.0f; };
-    const float a = g (i - 1), b = g (i), c = g (i + 1), d = g (i + 2);
-    return ((((d - a) * 0.5f + 1.5f * (b - c)) * f + (a - 2.5f * b + 2 * c - 0.5f * d)) * f + 0.5f * (c - a)) * f + b;
-}
+    static constexpr int half = 16, phases = 1024; std::vector<float> t;
+    explicit Sinc (double step) : t ((size_t) (phases + 1) * 2 * half)
+    {
+        const double cut = 0.97 / std::max (1.0, step);
+        for (int f = 0; f <= phases; ++f)
+        {
+            double sum = 0; float* o = t.data() + (size_t) f * 2 * half;
+            for (int k = 0; k < 2 * half; ++k) { const double d = k - half + 1 - (double) f / phases, w = std::abs (d) >= half ? 0.0 : 0.42 + 0.5 * std::cos (pi * d / half) + 0.08 * std::cos (2 * pi * d / half), v = (std::abs (d) < 1e-9 ? 1.0 : std::sin (pi * d * cut) / (pi * d * cut)) * w; o[k] = (float) v; sum += v; }
+            for (int k = 0; k < 2 * half; ++k) o[k] /= (float) sum;
+        }
+    }
+    float operator() (const std::vector<float>& x, double p) const
+    {
+        const long i = (long) std::floor (p), n = (long) x.size(); const double fr = (p - (double) i) * phases; const int f = std::min ((int) fr, phases - 1); const float m = (float) (fr - f);
+        const float *a = t.data() + (size_t) f * 2 * half, *b = a + 2 * half; float s0 = 0, s1 = 0; const long from = i - half + 1;
+        if (from >= 0 && from + 2 * half <= n) { const float* q = x.data() + from; for (int k = 0; k < 2 * half; ++k) { s0 += q[k] * a[k]; s1 += q[k] * b[k]; } }
+        else for (int k = 0; k < 2 * half; ++k) { const long q = from + k; if (q >= 0 && q < n) { s0 += x[(size_t) q] * a[k]; s1 += x[(size_t) q] * b[k]; } }
+        return s0 + (s1 - s0) * m;
+    }
+};
+
+void resample (const std::vector<float>& in, std::vector<float>& out, double step, int n) { const Sinc s (step); out.resize ((size_t) n); for (int i = 0; i < n; ++i) out[(size_t) i] = s (in, i * step); }
 
 RenderedPad renderPad (const Record& r, const Chop& c, const RenderSettings& s)
 {
@@ -375,19 +395,21 @@ RenderedPad renderPad (const Record& r, const Chop& c, const RenderSettings& s)
     std::array<std::vector<float>, 8> buf; for (auto& b : buf) b.assign ((size_t) total, 0.0f);
     if (direct)
     {
+        const Sinc sinc (kRate / s.sampleRate / stretchRatio);
         for (int i = 0; i < total; ++i)
         {
             const double p = recPos ((i - xf) / s.sampleRate);
-            for (size_t k = 0; k < 8; ++k) buf[k][(size_t) i] = hermite (r.stems[k / 2][k % 2], p);
+            for (size_t k = 0; k < 8; ++k) buf[k][(size_t) i] = sinc (r.stems[k / 2][k % 2], p);
         }
     }
     else
     {
         signalsmith::stretch::SignalsmithStretch<float> st (1234);
         st.presetDefault (8, (float) kRate);
-        st.setTransposeSemitones ((float) semis, (float) (8000 / kRate));
+        // pitch = stretch a little more or less, then resample: measured far cleaner than shifting inside the stretcher
+        const double rk = kRate * std::pow (2.0, semis / 12);
         const int inLat = st.inputLatency(), outLat = st.outputLatency();
-        const int n44 = (int) std::ceil (total / s.sampleRate * kRate) + 8;
+        const int n44 = (int) std::ceil (total / s.sampleRate * rk) + 40;
         std::array<std::vector<float>, 8> o; for (auto& v : o) v.assign ((size_t) (outLat + n44), 0.0f);
         const double lead = xf / s.sampleRate;
         auto feed = [&] (long from, long to, std::array<std::vector<float>, 8>& tmp)
@@ -399,21 +421,21 @@ RenderedPad renderPad (const Record& r, const Chop& c, const RenderSettings& s)
         long inPos = std::lround (recPos (-lead)) + inLat;
         const long pre = st.blockSamples() + st.intervalSamples();
         feed (inPos - pre, inPos, tmp); for (size_t k = 0; k < 8; ++k) ip[k] = tmp[k].data();
-        st.seek (ip, (int) pre, 1.0 / stretchRatio);
+        st.seek (ip, (int) pre, kRate / rk / stretchRatio);
         for (int done = 0; done < outLat + n44;)
         {
             const int n = std::min (512, outLat + n44 - done);
-            const long to = std::max (inPos, std::lround (recPos ((done + n) / kRate - lead)) + (long) inLat);
+            const long to = std::max (inPos, std::lround (recPos ((done + n) / rk - lead)) + (long) inLat);
             feed (inPos, to, tmp);
             for (size_t k = 0; k < 8; ++k) { ip[k] = tmp[k].data(); op[k] = o[k].data() + done; }
             st.process (ip, (int) (to - inPos), op, n);
             inPos = to; done += n;
         }
-        const double step = kRate / s.sampleRate;
+        const double step = rk / s.sampleRate; const Sinc sinc (step);
         for (size_t k = 0; k < 8; ++k)
         {
             if (std::abs (step - 1) < 1e-9) std::copy_n (o[k].begin() + outLat, total, buf[k].begin());
-            else for (int i = 0; i < total; ++i) buf[k][(size_t) i] = hermite (o[k], outLat + i * step);
+            else for (int i = 0; i < total; ++i) buf[k][(size_t) i] = sinc (o[k], outLat + i * step);
         }
     }
     for (size_t k = 0; k < 8; ++k)

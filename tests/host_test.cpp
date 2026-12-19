@@ -3,6 +3,8 @@
 //   faceb_host_test --online                      digs real records on archive.org
 #include "../Source/PluginEditor.h"
 #include <iostream>
+#include <thread>
+#include <chrono>
 using namespace juce;
 static int fails = 0;
 static void check (bool ok, const String& what) { std::cout << (ok ? "  ok    " : "  FAIL  ") << what << std::endl; if (! ok) ++fails; }
@@ -24,8 +26,21 @@ static int online (const String& argv1)
         RecordInfo r; bool wide = false; const auto e = d.findNext (f, r, wide, never); std::cout << DigFilter::regions()[f.region] << " / " << DigFilter::styles()[f.style] << " / " << DigFilter::eras()[f.eraIndex()] << " -> " << (e.isEmpty() ? r.title + " | " + r.artist + " | " + r.year + " | " + r.licenceName() + (wide ? " (widened)" : "") : e) << "  [" << d.lastFound << " records]" << std::endl; if (e.isEmpty()) { ++searches; check (Digger::licenceAllowed (r.licenceUrl, f.licence), "licence fits the filter"); }
     }
     check (searches >= 7, "archive.org searches answer");
-    for (int i = 0; i < 3; ++i) { const auto before = p.getInfo().key(); const auto t = Time::getMillisecondCounterHiRes(); p.nextRecord(); while (p.isBusy() && Time::getMillisecondCounterHiRes() - t < 240000) Thread::sleep (50); const auto n = p.getInfo(); std::cout << "next: " << n.title << " | " << n.licenceName() << " | " << p.getStatus() << " | " << (Time::getMillisecondCounterHiRes() - t) / 1000 << " s" << std::endl; if (n.key().isNotEmpty() && n.key() != before) { ++landed; auto r = p.getRecord(); const auto cf = Digger::coverFile (n); check (cf.existsAsFile() && ImageFileFormat::loadFrom (cf).isValid(), "its own sleeve is here: " + n.coverUrl); if (argv1.isNotEmpty()) shot (p, File (argv1).getChildFile ("online_" + String (i + 1) + ".png"), 0); std::cout << "   " << r->grid.bpm << " bpm, " << r->key.name() << std::endl; } }
-    check (landed == 3, "three records landed, chopped"); return fails;
+    // a beatmaker at 130 BPM who listens to each record for 8 seconds, in real time
+    h.bpm = 130; h.play = true; std::atomic<bool> stop { false }; std::atomic<int> blocks { 0 }, late { 0 }; std::atomic<double> worst { 0 };
+    std::thread audio ([&] { AudioBuffer<float> b (2, 256); MidiBuffer m; auto next = std::chrono::steady_clock::now(); long long n = 0; while (! stop) { h.ppq = (double) n * 256 / 48000 * 130 / 60; n++; const auto t0 = Time::getMillisecondCounterHiRes(); m.clear(); p.processBlock (b, m); const double d = Time::getMillisecondCounterHiRes() - t0; if (d > worst) worst = d; if (d > 5.33) ++late; ++blocks; next += std::chrono::microseconds (5333); std::this_thread::sleep_until (next); } });
+    MessageManager::getInstance()->runDispatchLoopUntil (300); p.startDigging(); double total = 0, worstWait = 0, worstStretch = 1;
+    for (int i = 0; i < 7; ++i)
+    {
+        const auto before = p.getInfo().key(); const auto t = Time::getMillisecondCounterHiRes(); p.nextRecord(); while (p.isBusy() && Time::getMillisecondCounterHiRes() - t < 90000) MessageManager::getInstance()->runDispatchLoopUntil (20);
+        const double w = (Time::getMillisecondCounterHiRes() - t) / 1000; const auto n = p.getInfo(); if (n.key().isEmpty() || n.key() == before) { std::cout << "no record: " << p.getStatus() << std::endl; continue; } ++landed; total += w; worstWait = jmax (worstWait, i ? w : 0.0); auto r = p.getRecord(); const double st = faceb::stretchNeeded (r->grid.bpm, 130); worstStretch = jmax (worstStretch, st);
+        std::cout << "next " << i + 1 << ": " << w << " s | " << n.title << " | record " << r->grid.bpm << " bpm, stretch " << roundToInt ((st - 1) * 100) << " % | clip " << n.clipSize / 1000 << " kB | ready ahead " << p.recordsReady() << std::endl;
+        check (Digger::coverFile (n).existsAsFile(), "its own sleeve is here"); if (argv1.isNotEmpty() && i < 3) shot (p, File (argv1).getChildFile ("online_" + String (i + 1) + ".png"), 0);
+        p.padDown (i % 5); MessageManager::getInstance()->runDispatchLoopUntil (8000); p.padUp (i % 5);
+        if (argv1.isNotEmpty() && i < 3) { const auto wv = p.exportWav (0); if (wv.existsAsFile()) wv.copyFileTo (File (argv1).getChildFile ("pad_" + String (i + 1) + ".wav")); }
+    }
+    stop = true; audio.join(); std::cout << "audio: " << blocks << " blocks, " << late << " late, slowest " << worst << " ms (limit 5.33)" << std::endl;
+    check (landed == 7, "seven records landed"); check (worstWait < 12, "after the first one, never long to wait (" + String (worstWait, 1) + " s)"); check (worstStretch < 1.25, "records suit the tempo of the song"); check (late <= blocks / 1000, "the audio keeps up while digging"); return fails;
 }
 
 int main (int argc, char** argv)

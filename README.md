@@ -9,7 +9,7 @@ Press **Next record**: FACE B finds a freely licensed record on the Internet Arc
 - Credits: copies the attribution text of every record used
 - SAMPLETTE tab: browse samplette.io inside the plugin (listening only)
 
-**Licences.** FACE B only digs in catalogues where artists and netlabels publish their own music (Jamendo and Netlabels collections), so most records date from the 2000s on. "OK to sell" keeps CC0 and CC BY. Always check the record's page before a release.
+**Licences.** "OK to sell" keeps public domain, CC0 and CC BY. Licences are declared by whoever uploaded the record: check its page before a release.
 
 ## Build
 `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release`
