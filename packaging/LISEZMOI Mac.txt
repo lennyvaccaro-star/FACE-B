@@ -1,0 +1,14 @@
+FACE B - by LE2NY / VELOURS
+
+INSTALLER
+1. Clic droit sur "Installer FACE B.command", puis Ouvrir.
+   Si macOS bloque : Reglages Systeme > Confidentialite et securite > Ouvrir quand meme.
+2. Dans FL Studio : Options > Manage plugins > Find installed plugins, puis ajoute FACE B.
+
+JOUER
+- Next record : trouve un disque libre, le decoupe et le cale sur ton tempo (internet requis).
+- Les 7 pads se jouent avec les notes Do a Fa# de n'importe quelle octave.
+- Glisse WAV ou MIDI d'un pad vers ta DAW. Glisse un son a toi dans la fenetre pour le decouper.
+- CREDITS copie les credits a joindre a ta sortie.
+
+Verifie toujours la page du disque avant une sortie : la licence est declaree par la personne qui l'a mis en ligne.

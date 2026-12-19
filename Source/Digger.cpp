@@ -1,0 +1,301 @@
+#include "Digger.h"
+#include <juce_graphics/juce_graphics.h>
+using namespace juce;
+
+String RecordInfo::licenceName() const
+{
+    const auto u = licenceUrl.toLowerCase();
+    if (isLocal()) return "your file";
+    if (u.contains ("publicdomain/zero") || u.contains ("/zero/")) return "CC0";
+    if (u.contains ("publicdomain") || u.contains ("/mark/")) return "Public domain";
+    auto part = u.fromFirstOccurrenceOf ("/licenses/", false, false);
+    auto kind = part.upToFirstOccurrenceOf ("/", false, false).toUpperCase();
+    auto ver = part.fromFirstOccurrenceOf ("/", false, false).upToFirstOccurrenceOf ("/", false, false);
+    return kind.isEmpty() ? "see page" : ("CC " + kind + " " + ver).trim();
+}
+String RecordInfo::licenceAdvice() const
+{
+    if (isLocal()) return "clear it yourself";
+    const auto n = licenceName();
+    if (n.contains ("ND")) return "no remixing";
+    if (n.contains ("NC")) return "not for sale";
+    if (n.contains ("SA")) return "credit, same licence";
+    if (n.startsWith ("CC BY")) return "credit needed";
+    if (n == "CC0" || n == "Public domain") return "free to use";
+    return "check the page";
+}
+String RecordInfo::credit() const
+{
+    String s; s << "\"" << title << "\" by " << (artist.isEmpty() ? String ("unknown artist") : artist);
+    if (year.isNotEmpty()) s << " (" << year << ")";
+    s << newLine;
+    if (isLocal()) s << "Source: personal file, " << File (localPath).getFileName() << newLine << "Licence: to be cleared by you" << newLine;
+    else s << "Source: " << pageUrl << newLine << "Licence: " << licenceName() << " (" << licenceUrl << ")" << newLine << "Changes: sampled, chopped and time-stretched" << newLine;
+    return s;
+}
+ValueTree RecordInfo::toTree() const
+{
+    ValueTree t ("RECORD");
+    t.setProperty ("id", id, nullptr).setProperty ("title", title, nullptr).setProperty ("artist", artist, nullptr).setProperty ("year", year, nullptr)
+     .setProperty ("licence", licenceUrl, nullptr).setProperty ("page", pageUrl, nullptr).setProperty ("file", fileUrl, nullptr).setProperty ("path", localPath, nullptr).setProperty ("cover", coverUrl, nullptr).setProperty ("start", excerptStart, nullptr);
+    if (hasChops) for (auto& c : chops)
+    {
+        ValueTree k ("CHOP"); k.setProperty ("b", c.startBeat, nullptr).setProperty ("o", c.startOffset, nullptr).setProperty ("l", c.beats, nullptr).setProperty ("k", c.kind, nullptr).setProperty ("v", c.vox, nullptr).setProperty ("r", c.reverse, nullptr);
+        t.appendChild (k, nullptr);
+    }
+    return t;
+}
+RecordInfo RecordInfo::fromTree (const ValueTree& t)
+{
+    RecordInfo r; r.id = t["id"].toString(); r.title = t["title"].toString(); r.artist = t["artist"].toString(); r.year = t["year"].toString();
+    r.licenceUrl = t["licence"].toString(); r.pageUrl = t["page"].toString(); r.fileUrl = t["file"].toString(); r.localPath = t["path"].toString(); r.coverUrl = t["cover"].toString(); r.excerptStart = t.getProperty ("start", -1.0);
+    if (t.getNumChildren() == faceb::numPads)
+    {
+        r.hasChops = true;
+        for (int i = 0; i < faceb::numPads; ++i) { auto k = t.getChild (i); auto& c = r.chops[(size_t) i]; c.startBeat = k["b"]; c.startOffset = k["o"]; c.beats = k["l"]; c.kind = k["k"]; c.vox = k["v"]; c.reverse = k["r"]; }
+    }
+    return r;
+}
+
+//==============================================================================
+struct Term { const char* label; const char* query; };
+static const Term regionTerms[] = {
+    { "Anywhere", "" }, { "France", "France OR French OR francais OR Paris" }, { "USA", "USA OR American OR \"New York\" OR Chicago OR Detroit" }, { "UK", "UK OR British OR England OR London" },
+    { "Brazil", "Brazil OR Brasil OR brazilian OR \"bossa nova\" OR samba" }, { "Italy", "Italy OR Italia OR italian" }, { "Spain & Latin", "Spain OR Mexico OR Argentina OR latin OR Cuba OR Colombia" },
+    { "West Africa", "Nigeria OR Ghana OR Mali OR Senegal OR afrobeat OR highlife" }, { "North Africa", "Algeria OR Morocco OR Tunisia OR Egypt OR arabic OR rai" }, { "Japan", "Japan OR Japanese OR Tokyo" },
+    { "India", "India OR Indian OR raga OR hindustani" }, { "Eastern Europe", "Russia OR Poland OR Ukraine OR Bulgaria OR balkan OR Romania" }, { "Germany", "Germany OR German OR Berlin" }, { "Caribbean", "Jamaica OR Haiti OR reggae OR calypso OR Trinidad" } };
+static const Term styleTerms[] = {
+    { "Any style", "music OR soul OR jazz OR funk OR folk OR ambient OR instrumental OR blues OR world" }, { "Soul", "soul OR \"neo soul\" OR \"neo-soul\" OR rnb OR \"r&b\" OR motown" }, { "Funk", "funk OR disco OR groove" }, { "Jazz", "jazz OR \"smooth jazz\" OR bebop OR swing" },
+    { "Afro", "afrobeat OR african OR highlife OR afro" }, { "Gospel", "gospel OR choir OR spiritual" }, { "Blues", "blues" }, { "Brazil", "bossa OR samba OR mpb OR brazilian" }, { "Reggae & dub", "reggae OR dub OR ska" },
+    { "Hip-hop", "\"hip hop\" OR hiphop OR \"hip-hop\" OR \"trip hop\" OR instrumental" }, { "Ambient", "ambient OR downtempo OR chillout" }, { "Psych & rock", "psychedelic OR \"progressive rock\" OR psych OR rock" }, { "Folk", "folk OR acoustic OR singer-songwriter" },
+    { "Classical", "classical OR piano OR orchestra OR strings" }, { "Soundtrack", "soundtrack OR cinematic OR library" }, { "Electronic", "electronic OR synth OR electronica" } };
+
+template <size_t N> static StringArray labels (const Term (&t)[N]) { StringArray a; for (auto& x : t) a.add (x.label); return a; }
+const StringArray& DigFilter::regions()  { static const auto a = labels (regionTerms); return a; }
+const StringArray& DigFilter::styles()   { static const auto a = labels (styleTerms); return a; }
+const StringArray& DigFilter::fames()    { static const StringArray a { "Hits & obscure", "Obscure", "Well known" }; return a; }
+const StringArray& DigFilter::licences() { static const StringArray a { "OK to sell", "OK to remix", "Every free licence" }; return a; }
+const StringArray& DigFilter::eras()     { static const StringArray a { "Any year", "Before 1960", "1960s", "1970s", "1980s", "1990s", "2000s", "2010s", "2020s" }; return a; }
+void DigFilter::eraRange (int i, int& a, int& b) { static const int r[][2] = { { 0, 0 }, { 1900, 1959 }, { 1960, 1969 }, { 1970, 1979 }, { 1980, 1989 }, { 1990, 1999 }, { 2000, 2009 }, { 2010, 2019 }, { 2020, 2029 } }; i = jlimit (0, 8, i); a = r[i][0]; b = r[i][1]; }
+int DigFilter::eraIndex() const { for (int i = 0; i < 9; ++i) { int a, b; eraRange (i, a, b); if (a == yearFrom && b == yearTo) return i; } return 0; }
+
+String DigFilter::query (int relax) const
+{
+    String q ("mediatype:audio AND licenseurl:*creativecommons*");
+    q << " AND subject:(" << styleTerms[jlimit (0, (int) std::size (styleTerms) - 1, style)].query << ")";
+    q << " AND NOT collection:(librivoxaudio OR audio_bookspoetry OR audio_podcast OR podcasts OR audio_news OR audio_religion OR radio OR oldtimeradio OR radio-aporee-maps)";
+    q << " AND NOT subject:(podcast OR audiobook OR interview OR lecture OR sermon OR speech OR \"field recording\")";
+    if (relax < 3 && region > 0) q << " AND (" << regionTerms[jlimit (0, (int) std::size (regionTerms) - 1, region)].query << ")";
+    if (relax < 2 && yearFrom > 0) q << " AND date:[" << yearFrom << "-01-01 TO " << yearTo << "-12-31]";
+    if (relax < 1 && fame == 1) q << " AND downloads:[0 TO 1500]";
+    if (relax < 1 && fame == 2) q << " AND downloads:[10000 TO 999999999]";
+    return q;
+}
+
+bool Digger::licenceAllowed (const String& url, int mode)
+{
+    const auto u = url.toLowerCase();
+    if (! (u.contains ("creativecommons.org") || u.contains ("publicdomain"))) return false;
+    if (u.contains ("publicdomain") || u.contains ("/zero/") || u.contains ("/mark/")) return true;
+    const auto kind = u.fromFirstOccurrenceOf ("/licenses/", false, false).upToFirstOccurrenceOf ("/", false, false);
+    if (mode == 0) return kind == "by";                       // share-alike would force the licence onto the new song
+    if (mode == 1) return kind.isNotEmpty() && ! kind.contains ("nd");
+    return kind.isNotEmpty();
+}
+
+//==============================================================================
+File Digger::dataFolder()
+{
+   #if JUCE_MAC
+    auto f = File::getSpecialLocation (File::userApplicationDataDirectory).getChildFile ("Application Support/VELOURS/FACE B");
+   #else
+    auto f = File::getSpecialLocation (File::userApplicationDataDirectory).getChildFile ("VELOURS/FACE B");
+   #endif
+    f.createDirectory(); return f;
+}
+File Digger::cacheFolder() { auto f = dataFolder().getChildFile ("cache"); f.createDirectory(); return f; }
+
+bool Digger::get (const URL& url, MemoryBlock& out, const Stop& stop, int64 maxBytes, String& error)
+{
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        int status = 0;
+        auto s = url.createInputStream (URL::InputStreamOptions (URL::ParameterHandling::inAddress).withConnectionTimeoutMs (12000).withNumRedirectsToFollow (6).withStatusCode (&status)
+                                        .withExtraHeaders ("User-Agent: FACE-B/1.0 (audio plugin; https://github.com/lennyvaccaro-star)\r\nAccept: */*")
+                                        .withProgressCallback ([stop] (int, int) { return ! stop(); }));
+        if (stop()) { error = "stopped"; return false; }
+        if (s != nullptr && (status == 0 || (status >= 200 && status < 300)))
+        {
+            out.reset(); HeapBlock<char> b (65536);
+            while (! s->isExhausted() && (int64) out.getSize() < maxBytes)
+            {
+                if (stop()) { error = "stopped"; return false; }
+                const int n = s->read (b, 65536); if (n <= 0) break; out.append (b, (size_t) n);
+            }
+            if (out.getSize() > 0) return true;
+        }
+        error = status == 0 ? "No connection to archive.org" : status == 429 ? String ("archive.org asks to slow down, try again in a minute") : "archive.org answered " + String (status);
+        if (status == 429 || status == 404 || status == 403) break;
+        Thread::sleep (400);
+    }
+    return false;
+}
+
+static String firstOf (const var& v) { if (auto* a = v.getArray()) return a->isEmpty() ? String() : a->getFirst().toString(); return v.toString(); }
+
+void Digger::parseSearch (const var& json, int licence, std::vector<RecordInfo>& out, int& numFound)
+{
+    const auto resp = json["response"]; numFound = (int) resp["numFound"];
+    if (auto* docs = resp["docs"].getArray())
+        for (auto& d : *docs)
+        {
+            RecordInfo r; r.id = d["identifier"].toString(); r.licenceUrl = firstOf (d["licenseurl"]);
+            if (r.id.isEmpty() || ! licenceAllowed (r.licenceUrl, licence)) continue;
+            r.title = firstOf (d["title"]); r.artist = firstOf (d["creator"]); r.year = firstOf (d["year"]); if (r.year.isEmpty()) r.year = firstOf (d["date"]).substring (0, 4);
+            r.pageUrl = "https://archive.org/details/" + r.id; out.push_back (r);
+        }
+}
+
+static double lengthSeconds (const String& s)
+{
+    if (! s.contains (":")) return s.getDoubleValue();
+    double t = 0; for (auto& p : StringArray::fromTokens (s, ":", "")) t = t * 60 + p.getDoubleValue(); return t;
+}
+
+static String downloadUrl (const String& id, const String& name)
+{
+    StringArray parts; for (auto& x : StringArray::fromTokens (name, "/", "")) parts.add (URL::addEscapeChars (x, false));
+    return "https://archive.org/download/" + id + "/" + parts.joinIntoString ("/");
+}
+
+// the sleeve uploaded with the record: never a waveform or a spectrogram made by the site
+static String findCover (const var& meta)
+{
+    String best; int top = -100;
+    if (auto* files = meta["files"].getArray())
+        for (auto& f : *files)
+        {
+            const auto name = f["name"].toString(), low = name.toLowerCase(), fmt = f["format"].toString().toLowerCase(); const auto size = f["size"].toString().getLargeIntValue();
+            if (! (low.endsWith (".jpg") || low.endsWith (".jpeg") || low.endsWith (".png"))) continue;
+            if (f["source"].toString() != "original" || low.contains ("spectrogram") || low.contains ("waveform") || fmt.contains ("thumb") || low.contains ("__ia_thumb") || size < 6000 || size > 12000000) continue;
+            int s = 0; for (auto* k : { "cover", "front", "folder", "artwork", "sleeve" }) if (low.contains (k)) s += 10; for (auto* k : { "back", "inlay", "tray", "inside", "disc", "label", "booklet" }) if (low.contains (k)) s -= 12;
+            if (size > 4000000) s -= 2; if (s > top) { top = s; best = name; }
+        }
+    return best;
+}
+
+bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng)
+{
+    const auto cover = findCover (meta); if (cover.isEmpty()) return false; // no sleeve, no dig
+    r.coverUrl = downloadUrl (r.id, cover);
+    struct C { String name, title, artist; int rank; }; std::vector<C> c; int best = 99;
+    if (auto* files = meta["files"].getArray())
+        for (auto& f : *files)
+        {
+            const auto name = f["name"].toString(), fmt = f["format"].toString().toLowerCase();
+            if (! name.endsWithIgnoreCase (".mp3") || f["private"].toString() == "true") continue;
+            const double len = lengthSeconds (f["length"].toString()); const auto size = f["size"].toString().getLargeIntValue();
+            if (len < 40 || len > 900 || size > 40000000) continue;
+            const int rank = fmt.contains ("vbr") ? 0 : fmt.contains ("64kbps") ? 2 : 1; best = jmin (best, rank);
+            c.push_back ({ name, f["title"].toString(), f["artist"].toString().isNotEmpty() ? f["artist"].toString() : f["creator"].toString(), rank });
+        }
+    c.erase (std::remove_if (c.begin(), c.end(), [best] (const C& x) { return x.rank != best; }), c.end());
+    if (c.empty()) return false;
+    const auto& p = c[rng() % c.size()];
+    if (p.title.isNotEmpty()) r.title = p.title;
+    if (p.artist.isNotEmpty()) r.artist = p.artist;
+    r.fileUrl = downloadUrl (r.id, p.name);
+    return true;
+}
+
+String Digger::findNext (const DigFilter& f, RecordInfo& out, bool& widened, const Stop& stop)
+{
+    String error; widened = false;
+    if (! poolValid || ! (poolFilter == f)) { pool.clear(); poolRelax = 0; poolFilter = f; poolValid = true; }
+    for (int tries = 0; tries < 40; ++tries)
+    {
+        if (stop()) return "stopped";
+        if (pool.empty())
+        {
+            auto search = [&] (int page, int rows, int& found) -> bool
+            {
+                String u ("https://archive.org/advancedsearch.php?q="); u << URL::addEscapeChars (f.query (poolRelax), true);
+                for (auto* k : { "identifier", "title", "creator", "year", "date", "licenseurl" }) u << "&fl%5B%5D=" << k;
+                u << "&rows=" << rows << "&page=" << page << "&output=json";
+                MemoryBlock b; if (! get (URL (u), b, stop, 8000000, error)) return false;
+                const auto j = JSON::parse (b.toString()); if (! j.isObject()) { error = "archive.org sent an unreadable answer"; return false; }
+                parseSearch (j, f.licence, pool, found); return true;
+            };
+            int found = 0; constexpr int rows = 200;
+            if (! search (1, rows, found)) return error;
+            if (found > rows) { pool.clear(); int dummy = 0; const int pages = jmin (found, 9800) / rows + 1; if (! search (1 + (int) (rng() % (unsigned) pages), rows, dummy)) return error; }
+            pool.erase (std::remove_if (pool.begin(), pool.end(), [this] (auto& r) { return seen.count (r.id) > 0; }), pool.end());
+            std::shuffle (pool.begin(), pool.end(), rng);
+            if (pool.empty()) { if (poolRelax < 3 && tries % 2 == 1) ++poolRelax; error = "Nothing in this corner, try other filters"; continue; }
+        }
+        widened = poolRelax > 0;
+        auto r = pool.back(); pool.pop_back(); seen.insert (r.id);
+        MemoryBlock b; if (! get (URL ("https://archive.org/metadata/" + URL::addEscapeChars (r.id, false)), b, stop, 8000000, error)) { if (error.startsWith ("No conn") || error == "stopped") return error; continue; }
+        if (pickTrack (JSON::parse (b.toString()), r, rng)) { out = r; return {}; }
+        error = "Nothing playable found, try again";
+    }
+    return error;
+}
+
+File Digger::coverFile (const RecordInfo& r) { return cacheFolder().getChildFile ("sleeve_" + String::toHexString ((r.isLocal() ? r.localPath : r.coverUrl).hashCode64()) + ".img"); }
+
+bool Digger::fetchCover (const RecordInfo& r, const Stop& stop)
+{
+    const auto f = coverFile (r); if (f.existsAsFile()) return true; if (r.coverUrl.isEmpty()) return false;
+    MemoryBlock b; String e; if (! get (URL (r.coverUrl), b, stop, 13000000, e)) return false;
+    auto i = ImageFileFormat::loadFrom (b.getData(), b.getSize()); if (! i.isValid() || i.getWidth() < 60) return false;
+    const int side = jmin (i.getWidth(), i.getHeight()); const auto sq = i.getWidth() > i.getHeight() * 5 / 4 || i.getHeight() > i.getWidth() * 5 / 4 ? i.getClippedImage ({ (i.getWidth() - side) / 2, (i.getHeight() - side) / 2, side, side }) : i;
+    f.deleteFile(); FileOutputStream o (f); PNGImageFormat png; return o.openedOk() && png.writeImageToStream (sq.rescaled (640, 640, Graphics::highResamplingQuality).convertedToFormat (Image::RGB), o);
+}
+
+// sleeve stored inside an MP3 (ID3v2 APIC), FLAC or M4A: find the picture by its own signature
+void Digger::saveEmbeddedCover (const File& audio, const RecordInfo& r)
+{
+    const auto f = coverFile (r); if (f.existsAsFile()) return; auto done = [&] (Image i) { if (! i.isValid() || i.getWidth() < 60) return false; FileOutputStream o (f); PNGImageFormat png; return o.openedOk() && png.writeImageToStream (i.rescaled (640, 640, Graphics::highResamplingQuality).convertedToFormat (Image::RGB), o); };
+    FileInputStream in (audio); if (! in.openedOk()) return; MemoryBlock b; in.readIntoMemoryBlock (b, 8000000); const auto* d = static_cast<const uint8*> (b.getData()); const size_t n = b.getSize();
+    for (size_t i = 0; i + 16 < n; ++i)
+    {
+        const bool jpg = d[i] == 0xff && d[i + 1] == 0xd8 && d[i + 2] == 0xff && (d[i + 3] >= 0xe0 || d[i + 3] == 0xdb), png = std::memcmp (d + i, "\x89PNG\r\n\x1a\n", 8) == 0;
+        if ((jpg || png) && done (ImageFileFormat::loadFrom (d + i, n - i))) return;
+    }
+    for (auto* name : { "cover.jpg", "folder.jpg", "front.jpg", "cover.png", "folder.png" }) if (done (ImageFileFormat::loadFrom (audio.getSiblingFile (name)))) return;
+}
+
+String Digger::fetch (const RecordInfo& r, File& out, const Stop& stop)
+{
+    if (r.isLocal()) { out = File (r.localPath); return out.existsAsFile() ? String() : "File not found: " + out.getFileName(); }
+    out = cacheFolder().getChildFile (String::toHexString (r.fileUrl.hashCode64()) + ".mp3");
+    if (out.existsAsFile() && out.getSize() > 10000) { out.setLastAccessTime (Time::getCurrentTime()); return {}; }
+    MemoryBlock b; String error; if (! get (URL (r.fileUrl), b, stop, 45000000, error)) return error;
+    if (! out.replaceWithData (b.getData(), b.getSize())) return "Cannot write to disk";
+    // keep the cache under ~1.5 GB
+    auto files = cacheFolder().findChildFiles (File::findFiles, false, "*.mp3"); int64 total = 0; for (auto& x : files) total += x.getSize();
+    if (total > 1500000000) { std::sort (files.begin(), files.end(), [] (auto& a, auto& c) { return a.getLastAccessTime() < c.getLastAccessTime(); }); for (auto& x : files) { if (total < 1200000000) break; if (x == out) continue; total -= x.getSize(); x.deleteFile(); } }
+    return {};
+}
+
+bool decodeAudio (const File& file, faceb::Stereo& out, double maxSeconds, String& error)
+{
+    AudioFormatManager fm; fm.registerBasicFormats();
+    std::unique_ptr<AudioFormatReader> r (fm.createReaderFor (file));
+    if (r == nullptr || r->sampleRate < 8000 || r->lengthInSamples < (int64) (r->sampleRate * 4)) { error = r == nullptr ? "This file cannot be read" : "This sound is too short"; return false; }
+    const int n = (int) jmin ((double) r->lengthInSamples, maxSeconds * r->sampleRate);
+    AudioBuffer<float> b (2, n + 8); b.clear(); r->read (&b, 0, n, 0, true, true);
+    if (r->numChannels == 1) b.copyFrom (1, 0, b, 0, 0, n);
+    const double ratio = r->sampleRate / faceb::kRate; const int m = (int) (n / ratio);
+    for (int c = 0; c < 2; ++c)
+    {
+        auto& o = out[(size_t) c];
+        if (std::abs (ratio - 1) < 1e-9) o.assign (b.getReadPointer (c), b.getReadPointer (c) + n);
+        else { o.resize ((size_t) m); WindowedSincInterpolator w; w.process (ratio, b.getReadPointer (c), o.data(), m, n, 0); }
+    }
+    float pk = 0; for (auto& c : out) for (auto v : c) pk = jmax (pk, std::abs (v));
+    if (pk < 1e-3f) { error = "This sound is silent"; return false; }
+    const float g = 0.7f / pk; for (auto& c : out) for (auto& v : c) v *= g; // same level from one record to the next
+    return true;
+}

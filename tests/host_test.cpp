@@ -1,0 +1,61 @@
+// Runs the whole plugin without a DAW.
+//   faceb_host_test <audio file> <out folder>     offline checks + screenshots
+//   faceb_host_test --online                      digs real records on archive.org
+#include "../Source/PluginEditor.h"
+#include <iostream>
+using namespace juce;
+static int fails = 0;
+static void check (bool ok, const String& what) { std::cout << (ok ? "  ok    " : "  FAIL  ") << what << std::endl; if (! ok) ++fails; }
+struct Head : AudioPlayHead { double bpm = 82, ppq = 0; bool play = true; Optional<PositionInfo> getPosition() const override { PositionInfo p; p.setBpm (bpm); p.setPpqPosition (ppq); p.setIsPlaying (play); return p; } };
+static void setP (FaceBProcessor& p, const char* id, float v) { auto* q = p.params.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); }
+static void shot (FaceBProcessor& p, const File& f, int tab) { MessageManager::getInstance()->runDispatchLoopUntil (300); std::unique_ptr<AudioProcessorEditor> e (p.createEditor()); dynamic_cast<FaceBEditor*> (e.get())->showTab (tab); MessageManager::getInstance()->runDispatchLoopUntil (900); auto i = e->createComponentSnapshot (e->getLocalBounds(), true, 1.5f); f.deleteFile(); FileOutputStream o (f); PNGImageFormat().writeImageToStream (i, o); }
+static AudioBuffer<float> run (FaceBProcessor& p, Head& h, double beats, std::vector<std::pair<double, MidiMessage>> ev, int block = 256)
+{
+    const double spb = 48000 * 60 / h.bpm; const int total = (int) (beats * spb); AudioBuffer<float> out (2, total); out.clear(); AudioBuffer<float> b (2, block);
+    for (int s = 0; s < total; s += block) { MidiBuffer m; for (auto& e : ev) { const int at = (int) (e.first * spb); if (at >= s && at < s + block) m.addEvent (e.second, at - s); } if (h.play) h.ppq = s / spb; p.processBlock (b, m); for (int c = 0; c < 2; ++c) out.copyFrom (c, s, b, c, 0, jmin (block, total - s)); } return out;
+}
+static void save (const AudioBuffer<float>& b, const File& f) { f.deleteFile(); WavAudioFormat w; auto* o = f.createOutputStream().release(); std::unique_ptr<AudioFormatWriter> wr (w.createWriterFor (o, 48000, 2, 24, {}, 0)); wr->writeFromAudioSampleBuffer (b, 0, b.getNumSamples()); }
+
+static int online (const String& argv1)
+{
+    Digger d; const Digger::Stop never = [] { return false; }; FaceBProcessor p; Head h; p.setPlayHead (&h); p.prepareToPlay (48000, 256); int landed = 0, searches = 0;
+    for (auto f : { DigFilter { 0, 1, 0, 0, 0, 0 }, DigFilter { 0, 3, 1, 0, 0, 0 }, DigFilter { 1, 0, 0, 0, 0, 0 }, DigFilter { 3, 2, 0, 0, 2000, 2009 }, DigFilter { 7, 4, 0, 1, 0, 0 } })
+    {
+        RecordInfo r; bool wide = false; const auto e = d.findNext (f, r, wide, never); std::cout << DigFilter::regions()[f.region] << " / " << DigFilter::styles()[f.style] << " / " << DigFilter::eras()[f.eraIndex()] << " -> " << (e.isEmpty() ? r.title + " | " + r.artist + " | " + r.year + " | " + r.licenceName() + (wide ? " (widened)" : "") : e) << std::endl; if (e.isEmpty()) { ++searches; check (Digger::licenceAllowed (r.licenceUrl, f.licence), "licence fits the filter"); }
+    }
+    check (searches >= 4, "archive.org searches answer");
+    for (int i = 0; i < 2; ++i) { const auto before = p.getInfo().key(); const auto t = Time::getMillisecondCounterHiRes(); p.nextRecord(); while (p.isBusy() && Time::getMillisecondCounterHiRes() - t < 240000) Thread::sleep (50); const auto n = p.getInfo(); std::cout << "next: " << n.title << " | " << n.licenceName() << " | " << p.getStatus() << " | " << (Time::getMillisecondCounterHiRes() - t) / 1000 << " s" << std::endl; if (n.key().isNotEmpty() && n.key() != before) { ++landed; auto r = p.getRecord(); const auto cf = Digger::coverFile (n); check (cf.existsAsFile() && ImageFileFormat::loadFrom (cf).isValid(), "its own sleeve is here: " + n.coverUrl); if (argv1.isNotEmpty()) shot (p, File (argv1).getChildFile ("online_" + String (i + 1) + ".png"), 0); std::cout << "   " << r->grid.bpm << " bpm, " << r->key.name() << std::endl; } }
+    check (landed == 2, "two records landed, chopped"); return fails;
+}
+
+int main (int argc, char** argv)
+{
+    ScopedJuceInitialiser_GUI gui; if (argc > 1 && String (argv[1]) == "--online") { if (argc > 2) File (argv[2]).createDirectory(); return online (argc > 2 ? String (argv[2]) : String()); }
+    const File song (File::getCurrentWorkingDirectory().getChildFile (argv[1])), out (File::getCurrentWorkingDirectory().getChildFile (argv[2])); out.createDirectory();
+    auto proc = std::make_unique<FaceBProcessor>(); auto& p = *proc; check (p.modelsOk(), "models found"); Head h; p.setPlayHead (&h); p.prepareToPlay (48000, 256); { AudioBuffer<float> b (2, 256); MidiBuffer m; p.processBlock (b, m); }
+    shot (p, out.getChildFile ("ui_empty.png"), 0);
+    const auto t0 = Time::getMillisecondCounterHiRes(); p.loadFile (song); check (p.waitUntilIdle (120000), "record analysed and cut"); std::cout << "  (" << (Time::getMillisecondCounterHiRes() - t0) / 1000 << " s)" << std::endl;
+    auto rec = p.getRecord(); if (! rec) { std::cout << p.getStatus() << std::endl; return 1; }
+    setP (p, "tone", 0); auto a = run (p, h, 16, { { 0, MidiMessage::noteOn (1, 60, 1.0f) }, { 8, MidiMessage::noteOff (1, 60) }, { 9, MidiMessage::noteOn (1, 65, 1.0f) }, { 15, MidiMessage::noteOff (1, 65) } }); save (a, out.getChildFile ("pads.wav"));
+    const int spb = (int) (48000 * 60 / 82.0); check (a.getRMSLevel (0, 0, spb * 8) > 0.01f, "pad 1 plays"); check (a.getRMSLevel (0, (int) (8.3 * spb), spb / 2) < 1e-5f, "gate stops it"); check (a.getRMSLevel (0, 9 * spb, 4 * spb) > 0.001f, "pad 6 plays");
+    // looping: second pass identical to the first
+    const double hb = p.padHostBeats (2); auto l = run (p, h, hb * 2 + 0.5, { { 0, MidiMessage::noteOn (1, 62, 1.0f) } }); const int len = (int) std::lround (hb * 48000 * 60 / 82.0); float worst = 0; for (int i = 2000; i + len < l.getNumSamples() && i < len; ++i) worst = jmax (worst, std::abs (l.getSample (0, i) - l.getSample (0, i + len))); check (worst < 1e-4f, "loops exactly on the DAW grid (" + String (hb) + " beats, error " + String (worst) + ")"); run (p, h, 1, { { 0, MidiMessage::noteOff (1, 62) } });
+    // a late note joins the beat
+    auto late = run (p, h, 2, { { 0.06, MidiMessage::noteOn (1, 62, 1.0f) } }); run (p, h, 1, { { 0, MidiMessage::noteOff (1, 62) } }); float df = 0; for (int i = (int) (0.2 * spb); i < spb; ++i) df = jmax (df, std::abs (late.getSample (0, i) - l.getSample (0, i))); check (df < 0.02f, "late note lands on the beat (" + String (df) + ")");
+    // mutes
+    for (auto* s : { "voxMute", "drumsMute", "bassMute", "musicMute" }) setP (p, s, 1); auto mu = run (p, h, 2, { { 0, MidiMessage::noteOn (1, 60, 1.0f) }, { 1.5, MidiMessage::noteOff (1, 60) } }); check (mu.getMagnitude (0, spb) < 1e-6f, "all stems muted = silence"); setP (p, "bassSolo", 1); p.waitUntilIdle (5000); auto so = run (p, h, 2, { { 0, MidiMessage::noteOn (1, 60, 1.0f) }, { 1.5, MidiMessage::noteOff (1, 60) } }); check (so.getRMSLevel (0, 0, spb) > 1e-4f, "solo wins over mute"); for (auto* s : { "voxMute", "drumsMute", "bassMute", "musicMute", "bassSolo" }) setP (p, s, 0);
+    // pitch, key, slowed, dust
+    setP (p, "pitch", 3); setP (p, "key", 10); check (p.waitUntilIdle (60000), "re-cut after pitch and key change"); setP (p, "slowed", 1); setP (p, "dust", 0.6f); setP (p, "tone", -0.4f); p.waitUntilIdle (60000); auto fx = run (p, h, 8, { { 0, MidiMessage::noteOn (1, 61, 1.0f) }, { 7, MidiMessage::noteOff (1, 61) } }); save (fx, out.getChildFile ("slowed_dust.wav")); check (fx.getMagnitude (0, fx.getNumSamples()) < 1.5f && fx.getRMSLevel (0, 0, 4 * spb) > 0.005f, "slowed + dust sound sane (peak " + String (fx.getMagnitude (0, fx.getNumSamples())) + ")"); setP (p, "slowed", 0); setP (p, "dust", 0); setP (p, "tone", 0); setP (p, "pitch", 0); setP (p, "key", 0); p.waitUntilIdle (60000);
+    // exports
+    const auto w = p.exportWav (0), m = p.exportMidi (0); std::cout << "  " << w.getFileName() << " / " << m.getFileName() << std::endl; AudioFormatManager fm; fm.registerBasicFormats(); std::unique_ptr<AudioFormatReader> rd (fm.createReaderFor (w)); check (rd && std::abs ((double) rd->lengthInSamples - p.padHostBeats (0) * 48000 * 60 / 82.0) <= 1, "WAV is exactly the loop length"); MidiFile mf; FileInputStream ms (m); check (ms.openedOk() && mf.readFrom (ms) && mf.getNumTracks() > 0 && mf.getTrack (0)->getNumEvents() > 8, "MIDI has notes"); check (p.creditsText().contains (song.getFileNameWithoutExtension().replaceCharacter (0x5f, 0x20)), "credits name the record");
+    // sequencer
+    for (int i = 0; i < 16; ++i) p.sequence[(size_t) i] = i % 4 == 0 ? 1 + i / 4 : i == 15 ? 8 : 0; setP (p, "seq", 1); auto sq = run (p, h, 16, {}); save (sq, out.getChildFile ("sequence.wav")); check (sq.getRMSLevel (0, 0, 14 * spb) > 0.01f && sq.getMagnitude (0, (int) (15.3 * spb), spb / 2) < 1e-5f, "sequencer plays, stop step stops"); h.play = false; run (p, h, 1, {}); setP (p, "seq", 0);
+    // session recall
+    p.rechop (2); p.waitUntilIdle (60000); MemoryBlock st; p.getStateInformation (st); const auto chops = p.getChops(); { FaceBProcessor q; q.setPlayHead (&h); q.prepareToPlay (48000, 256); q.setStateInformation (st.getData(), (int) st.getSize()); check (q.waitUntilIdle (120000), "project reopens the record"); const auto c2 = q.getChops(); bool same = true; for (size_t i = 0; i < 7; ++i) same &= chops[i].startBeat == c2[i].startBeat && chops[i].beats == c2[i].beats; check (same, "with the same seven chops"); check (q.sequence[4] == 2, "and the same sequence"); }
+    // parsing and licences
+    check (Digger::licenceAllowed ("http://creativecommons.org/licenses/by/4.0/", 0) && ! Digger::licenceAllowed ("http://creativecommons.org/licenses/by-nc/3.0/", 0) && ! Digger::licenceAllowed ("http://creativecommons.org/licenses/by-sa/3.0/", 0) && ! Digger::licenceAllowed ("http://creativecommons.org/licenses/by-nc-nd/3.0/", 1) && Digger::licenceAllowed ("http://creativecommons.org/publicdomain/zero/1.0/", 0), "licence filter");
+    { RecordInfo r; r.id = "abc"; std::mt19937 g (1); check (Digger::pickTrack (JSON::parse (R"({"files":[{"name":"a b#1.mp3","format":"VBR MP3","length":"3:20","size":"5000000","title":"Song"},{"name":"x.mp3","format":"64Kbps MP3","length":"200","size":"1"},{"name":"a_spectrogram.png","format":"PNG","source":"original","size":"90000"},{"name":"back.jpg","format":"JPEG","source":"original","size":"90000"},{"name":"Front 1.jpg","format":"JPEG","source":"original","size":"90000"}]})"), r, g) && r.fileUrl == "https://archive.org/download/abc/a%20b%231.mp3", "track choice: " + r.fileUrl); check (r.coverUrl.endsWith ("/Front%201.jpg"), "picks the front sleeve: " + r.coverUrl); RecordInfo bare; bare.id = "x"; check (! Digger::pickTrack (JSON::parse (R"({"files":[{"name":"a.mp3","format":"VBR MP3","length":"200","size":"1"}]})"), bare, g), "records without a sleeve are skipped"); }
+    // the way it looks, with a pad down
+    h.play = true; p.padDown (0); run (p, h, 2.2, {}); p.rechop (6); p.waitUntilIdle (60000); for (int i = 0; i < 200 && ! p.midiReady (6); ++i) Thread::sleep (50); run (p, h, 1.3, {}); shot (p, out.getChildFile ("ui_pads.png"), 0); shot (p, out.getChildFile ("ui_seq.png"), 1); shot (p, out.getChildFile ("ui_crate.png"), 2);
+    proc.reset(); std::cout << (fails ? "FAILED " : "ALL OK ") << fails << std::endl; return fails;
+}

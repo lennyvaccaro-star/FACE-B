@@ -1,0 +1,73 @@
+name: Build FACE B
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (Apple Silicon + Intel)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DFACEB_TESTS=ON
+      - name: Build
+        run: cmake --build build --target FaceB_VST3 FaceB_AU faceb_host_test -j 4
+      - name: Dig real records on archive.org
+        run: |
+          T=$(find build -name faceb_host_test -type f -path '*artefacts*' | head -1)
+          FACEB_MODELS="$PWD/Resources/models.fbw" "$T" --online shots
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: screenshots, path: shots }
+      - name: Package
+        run: |
+          set -e
+          OUT="dist/FACE B"; mkdir -p "$OUT"
+          cp -R "build/FaceB_artefacts/Release/VST3/FACE B.vst3" "build/FaceB_artefacts/Release/AU/FACE B.component" "$OUT/"
+          codesign --force --deep -s - "$OUT/FACE B.vst3"; codesign --force --deep -s - "$OUT/FACE B.component"
+          cp "packaging/Installer FACE B.command" "$OUT/"; chmod +x "$OUT/Installer FACE B.command"; cp "packaging/LISEZMOI Mac.txt" THIRD_PARTY.md "$OUT/"
+          cd dist && ditto -c -k --keepParent "FACE B" FACE-B-macOS.zip
+      - name: Validate
+        run: |
+          lipo -info "dist/FACE B/FACE B.vst3/Contents/MacOS/FACE B"
+          mkdir -p ~/Library/Audio/Plug-Ins/Components && cp -R "dist/FACE B/FACE B.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true; sleep 3
+          auval -v aumu Facb Velr
+          curl -sL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip && unzip -q pv.zip
+          pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --timeout-ms 120000 --validate "$PWD/dist/FACE B/FACE B.vst3"
+      - uses: actions/upload-artifact@v4
+        with: { name: FACE-B-macOS, path: dist/FACE-B-macOS.zip }
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with: { files: dist/FACE-B-macOS.zip }
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: WebView2
+        shell: pwsh
+        run: |
+          Register-PackageSource -provider NuGet -name nugetRepository -location https://www.nuget.org/api/v2 -Force
+          Install-Package Microsoft.Web.WebView2 -Scope CurrentUser -RequiredVersion 1.0.3485.44 -Source nugetRepository -Force
+      - name: Configure
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+      - name: Build
+        run: cmake --build build --config Release --target FaceB_VST3 --parallel 4
+      - name: Package and validate
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "dist/FACE B" | Out-Null
+          Copy-Item -Recurse "build/FaceB_artefacts/Release/VST3/FACE B.vst3" "dist/FACE B/"
+          Copy-Item "packaging/LISEZMOI Windows.txt","THIRD_PARTY.md" "dist/FACE B/"
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pv.zip; Expand-Archive pv.zip pv
+          $p = Start-Process -Wait -PassThru -NoNewWindow pv/pluginval.exe -ArgumentList '--strictness-level','5','--timeout-ms','120000','--validate',"`"$PWD\dist\FACE B\FACE B.vst3`""
+          if ($p.ExitCode -ne 0) { exit 1 }
+          Compress-Archive "dist/FACE B" dist/FACE-B-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: FACE-B-Windows, path: dist/FACE-B-Windows.zip }
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with: { files: dist/FACE-B-Windows.zip }
