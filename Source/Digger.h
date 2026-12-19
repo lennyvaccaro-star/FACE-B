@@ -8,7 +8,7 @@
 
 struct RecordInfo
 {
-    juce::String id, title, artist, year, licenceUrl, pageUrl, fileUrl, localPath, coverUrl;
+    juce::String id, title, artist, year, licenceUrl, pageUrl, fileUrl, localPath, coverUrl, direct; // direct: the server that holds the file, valid for a while
     double excerptStart = -1;
     juce::int64 clipFrom = 0, clipSize = 0;   // only this part of the MP3 is downloaded (0 = all of it)
     std::array<faceb::Chop, faceb::numPads> chops;
@@ -43,6 +43,8 @@ public:
     using Stop = std::function<bool()>;
     // finds one random playable record ; empty error = ok ; may be called from several threads
     juce::String findNext (const DigFilter&, RecordInfo& out, bool& widened, const Stop&);
+    juce::String fetchPart (const RecordInfo&, juce::int64 offset, juce::int64 size, juce::MemoryBlock&, const Stop&); // of the clip
+    static juce::File clipFile (const RecordInfo&); static bool storeClip (const RecordInfo&, const juce::MemoryBlock&);
     juce::String fetch (const RecordInfo&, juce::File& out, const Stop&);
 
     static juce::File coverFile (const RecordInfo&);            // where the sleeve lives on disk (may not exist)
@@ -64,3 +66,4 @@ private:
 
 // decodes any audio file to 44.1 kHz stereo
 bool decodeAudio (const juce::File&, faceb::Stereo& out, double maxSeconds, juce::String& error);
+bool decodeMp3Memory (const juce::MemoryBlock&, faceb::Stereo& out);

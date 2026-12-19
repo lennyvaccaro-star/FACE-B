@@ -37,7 +37,7 @@ FaceBProcessor::FaceBProcessor() : AudioProcessor (BusesProperties().withOutput 
     for (auto& p : playPos) p = -1.0f;
     status = store->ok ? "Press Next record, or drop a sound here" : "models.fbw is missing: reinstall FACE B";
     if (auto x = parseXML (stashFile())) { auto q = ValueTree::fromXml (*x); if (q.hasType ("STASH")) stash = q; }
-    digThread.startThread (Thread::Priority::low); renderThread.startThread (Thread::Priority::normal); for (int i = 0; i < 5; ++i) fetchers.add (new Fetcher (*this))->startThread (Thread::Priority::low); startTimerHz (12);
+    digThread.startThread (Thread::Priority::low); renderThread.startThread (Thread::Priority::normal); for (int i = 0; i < 8; ++i) fetchers.add (new Fetcher (*this))->startThread (Thread::Priority::low); startTimerHz (12);
 }
 FaceBProcessor::~FaceBProcessor() { stopTimer(); ++orderId; for (auto* f : fetchers) { f->signalThreadShouldExit(); f->notify(); } landed.signal(); digThread.signalThreadShouldExit(); renderThread.signalThreadShouldExit(); digThread.notify(); renderThread.notify(); digThread.stopThread (20000); for (auto* f : fetchers) f->stopThread (20000); renderThread.stopThread (20000); stashLeftovers(); }
 
@@ -111,6 +111,15 @@ std::vector<MidiNote> FaceBProcessor::midiFor (int p)
 //==============================================================================
 String FaceBProcessor::prepare (RecordInfo& i, std::shared_ptr<Record>& out, const Digger::Stop& stop, bool strict, std::mt19937& g)
 {
+    if (strict && ! i.isLocal() && ! Digger::clipFile (i).existsAsFile())
+    {   // a first listen of 18 seconds is enough to turn most records down
+        const int64 probe = i.clipSize * 18 / 46; MemoryBlock b; if (probe > 0)
+        {
+            if (auto e = digger.fetchPart (i, 0, probe, b, stop); e.isNotEmpty()) return e; Stereo s; if (! decodeMp3Memory (b, s)) return "unreadable"; const auto grid = findGrid (s); if (grid.confidence < 1.95f) return "no beat";
+            if (const double bpm = targetBpm(); bpm > 0 && stretchNeeded (grid.bpm, bpm) > 1.25) return "wrong tempo";
+            if (auto e = digger.fetchPart (i, probe, i.clipSize - probe, b, stop); e.isNotEmpty()) return e; Digger::storeClip (i, b);
+        }
+    }
     File f; if (auto e = digger.fetch (i, f, stop); e.isNotEmpty()) return e;
     if (i.isLocal()) Digger::saveEmbeddedCover (f, i); else if (! strict) digger.fetchCover (i, stop);
     Stereo track; String err; if (! decodeAudio (f, track, 420, err)) return err; if (stop()) return "stopped";
@@ -159,10 +168,11 @@ void FaceBProcessor::fetchLoop (Thread& t)
         const Digger::Stop stop = [&] { return t.threadShouldExit() || ! (getFilter() == f); };
         const auto t1 = Time::getMillisecondCounter(); auto p = fromStash (f); String e; if (! p) { p = std::make_unique<Ready>(); p->filter = f; e = digger.findNext (f, p->info, p->widened, stop); }
         if (e.isNotEmpty()) { if (e != "stopped") { { const ScopedLock sl (basketLock); fetchError = e; } landed.signal(); t.wait (jmin (30000, 1500 << jmin (4, failures++))); } continue; }
-        const auto t2 = Time::getMillisecondCounter(); ++stats.found; stats.msFind += (int) (t2 - t1); e = prepare (p->info, p->rec, stop, true, g); if (stop()) continue; stats.msPrepare += (int) (Time::getMillisecondCounter() - t2); if (e == "no beat") ++stats.beat; else if (e.isNotEmpty()) ++stats.net; if (e.isNotEmpty()) { if (e.startsWith ("No conn") || e.startsWith ("archive.org")) { { const ScopedLock sl (basketLock); fetchError = e; } t.wait (1000); } continue; }
-        failures = 0; const double bpm = targetBpm(), stretch = bpm > 0 ? stretchNeeded (p->rec->grid.bpm, bpm) : 1.0; const auto t3 = Time::getMillisecondCounter(); if (! digger.fetchCover (p->info, stop)) { ++stats.sleeve; continue; } stats.msCover += (int) (Time::getMillisecondCounter() - t3);
-        { const ScopedLock sl (basketLock); fetchError = {}; if (stretch <= 1.09 + 0.015 * jmin (6, misses.load())) { misses = 0; ++stats.kept; basket.push_back (std::move (p)); } else { ++misses; ++stats.tempo; spare.push_back (std::move (p)); if (spare.size() > 3) spare.erase (spare.begin()); } }
-        landed.signal(); digThread.notify();
+        const auto t2 = Time::getMillisecondCounter(); ++stats.found; stats.msFind += (int) (t2 - t1); e = prepare (p->info, p->rec, stop, true, g); if (stop()) continue; stats.msPrepare += (int) (Time::getMillisecondCounter() - t2); if (e == "no beat") ++stats.beat; else if (e == "wrong tempo") ++stats.tempo; else if (e.isNotEmpty()) ++stats.net; if (e.isNotEmpty()) { if (e.startsWith ("No conn") || e.startsWith ("archive.org")) { { const ScopedLock sl (basketLock); fetchError = e; } t.wait (1000); } continue; }
+        failures = 0; const double bpm = targetBpm(), stretch = bpm > 0 ? stretchNeeded (p->rec->grid.bpm, bpm) : 1.0; const auto mine = p->info;
+        { const ScopedLock sl (basketLock); fetchError = {}; if (stretch <= 1.12) { misses = 0; ++stats.kept; basket.push_back (std::move (p)); } else { ++misses; ++stats.tempo; spare.push_back (std::move (p)); if (spare.size() > 4) spare.erase (spare.begin()); } }
+        landed.signal(); digThread.notify(); // the record can already play ; its sleeve follows
+        const auto t3 = Time::getMillisecondCounter(); if (! digger.fetchCover (mine, [&t] { return t.threadShouldExit(); })) ++stats.sleeve; stats.msCover += (int) (Time::getMillisecondCounter() - t3); if (getInfo().key() == mine.key()) sendChangeMessage();
     }
 }
 
@@ -212,7 +222,7 @@ void FaceBProcessor::digLoop()
             politeThread (false); busy = true; progress = 0.05f; digging = true; wakeFetchers(); const auto t0 = Time::getMillisecondCounterHiRes(); std::unique_ptr<Ready> r; String e; bool told = false;
             while (! stop())
             {
-                const double waited = Time::getMillisecondCounterHiRes() - t0; if ((r = take (f, waited < 6000))) break; if (! told) { setStatus ("Digging through the crates"); told = true; }
+                const double waited = Time::getMillisecondCounterHiRes() - t0; if ((r = take (f, waited < 2500))) break; if (! told) { setStatus ("Digging through the crates"); told = true; }
                 { const ScopedLock sl (basketLock); e = fetchError; } if ((e.isNotEmpty() && waited > 4000) || waited > 60000) break; progress = (float) (0.05 + 0.35 * (1 - std::exp (-waited / 4000))); landed.wait (200);
             }
             if (stop()) continue; wakeFetchers();

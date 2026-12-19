@@ -208,7 +208,7 @@ bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng, std::
     std::shuffle (c.begin(), c.end(), rng); const auto album = r;
     auto fill = [&] (const C& p, RecordInfo& to)
     {
-        if (p.title.isNotEmpty()) to.title = p.title; if (p.artist.isNotEmpty()) to.artist = p.artist; to.fileUrl = downloadUrl (to.id, p.name); to.clipFrom = to.clipSize = 0;
+        if (p.title.isNotEmpty()) to.title = p.title; if (p.artist.isNotEmpty()) to.artist = p.artist; to.fileUrl = downloadUrl (to.id, p.name); const auto host = meta["d1"].toString(), dir = meta["dir"].toString(); to.direct = host.endsWith (".archive.org") && dir.startsWith ("/") ? "https://" + host + dir + "/" + to.fileUrl.fromFirstOccurrenceOf (to.id + "/", false, false) : String(); to.clipFrom = to.clipSize = 0;
         // 46 seconds somewhere in the body of the song is all we need
         const double bps = (double) p.size / p.len, want = 46; if (p.len > want + 8) { const double lo = p.len * 0.12, hi = jmax (lo + 0.1, jmin (p.len * 0.8, p.len - 4) - want); to.clipFrom = (int64) ((lo + (hi - lo) * (double) (rng() % 1000) / 1000.0) * bps); to.clipSize = (int64) (want * bps); }
     };
@@ -299,15 +299,25 @@ void Digger::saveEmbeddedCover (const File& audio, const RecordInfo& r)
     for (auto* name : { "cover.jpg", "folder.jpg", "front.jpg", "cover.png", "folder.png" }) if (done (ImageFileFormat::loadFrom (audio.getSiblingFile (name)))) return;
 }
 
+File Digger::clipFile (const RecordInfo& r) { return cacheFolder().getChildFile (String::toHexString ((r.fileUrl + String (r.clipFrom)).hashCode64()) + ".mp3"); }
+String Digger::fetchPart (const RecordInfo& r, int64 offset, int64 size, MemoryBlock& b, const Stop& stop)
+{
+    String error; const bool part = size > 0; const auto range = part ? "bytes=" + String (r.clipFrom + offset) + "-" + String (r.clipFrom + offset + size - 1) : String(); const auto limit = part ? size : (int64) 45000000;
+    if (r.direct.isNotEmpty() && get (URL (r.direct), b, stop, limit, error, range)) return {}; if (error == "stopped") return error;
+    return get (URL (r.fileUrl), b, stop, limit, error, range) ? String() : error;
+}
+bool Digger::storeClip (const RecordInfo& r, const MemoryBlock& b)
+{
+    const auto out = clipFile (r); const size_t skip = r.clipSize > 0 ? firstFrame (static_cast<const uint8*> (b.getData()), b.getSize()) : 0;
+    const auto tmp = out.getSiblingFile (out.getFileName() + String::toHexString (Random::getSystemRandom().nextInt())); return tmp.replaceWithData (static_cast<const char*> (b.getData()) + skip, b.getSize() - skip) && tmp.moveFileTo (out);
+}
+
 String Digger::fetch (const RecordInfo& r, File& out, const Stop& stop)
 {
     if (r.isLocal()) { out = File (r.localPath); return out.existsAsFile() ? String() : "File not found: " + out.getFileName(); }
-    out = cacheFolder().getChildFile (String::toHexString ((r.fileUrl + String (r.clipFrom)).hashCode64()) + ".mp3");
-    if (out.existsAsFile() && out.getSize() > 10000) { out.setLastAccessTime (Time::getCurrentTime()); return {}; }
-    MemoryBlock b; String error; const bool part = r.clipSize > 0;
-    if (! get (URL (r.fileUrl), b, stop, part ? r.clipSize : 45000000, error, part ? "bytes=" + String (r.clipFrom) + "-" + String (r.clipFrom + r.clipSize - 1) : String())) return error;
-    const size_t skip = part ? firstFrame (static_cast<const uint8*> (b.getData()), b.getSize()) : 0;
-    const auto tmp = out.getSiblingFile (out.getFileName() + String::toHexString (Random::getSystemRandom().nextInt())); if (! tmp.replaceWithData (static_cast<const char*> (b.getData()) + skip, b.getSize() - skip) || ! tmp.moveFileTo (out)) return "Cannot write to disk";
+    out = clipFile (r); if (out.existsAsFile() && out.getSize() > 10000) { out.setLastAccessTime (Time::getCurrentTime()); return {}; }
+    MemoryBlock b; if (auto e = fetchPart (r, 0, r.clipSize, b, stop); e.isNotEmpty()) return e;
+    if (! storeClip (r, b)) return "Cannot write to disk";
     // keep the cache under ~1.5 GB
     auto files = cacheFolder().findChildFiles (File::findFiles, false, "*.mp3"); int64 total = 0; for (auto& x : files) total += x.getSize();
     if (total > 1500000000) { std::sort (files.begin(), files.end(), [] (auto& a, auto& c) { return a.getLastAccessTime() < c.getLastAccessTime(); }); for (auto& x : files) { if (total < 1200000000) break; if (x == out) continue; total -= x.getSize(); x.deleteFile(); } }
@@ -327,9 +337,9 @@ String Digger::fetch (const RecordInfo& r, File& out, const Stop& stop)
 #endif
 
 // one decoder for every platform: what is tested is what people hear
-static double decodeMp3 (const File& f, AudioBuffer<float>& out, double maxSeconds)
+static double decodeMp3 (const MemoryBlock& b, AudioBuffer<float>& out, double maxSeconds)
 {
-    MemoryBlock b; if (! f.loadFileAsData (b)) return 0; const auto* d = static_cast<const uint8*> (b.getData()); int left = (int) b.getSize(), rate = 0, n = 0; auto dec = std::make_unique<mp3dec_t>(); mp3dec_init (dec.get()); std::vector<float> pcm (MINIMP3_MAX_SAMPLES_PER_FRAME); std::array<std::vector<float>, 2> ch;
+    const auto* d = static_cast<const uint8*> (b.getData()); int left = (int) b.getSize(), rate = 0, n = 0; auto dec = std::make_unique<mp3dec_t>(); mp3dec_init (dec.get()); std::vector<float> pcm (MINIMP3_MAX_SAMPLES_PER_FRAME); std::array<std::vector<float>, 2> ch;
     if (left > 10 && std::memcmp (d, "ID3", 3) == 0) { const int skip = jmin (left, 10 + ((d[6] & 127) << 21 | (d[7] & 127) << 14 | (d[8] & 127) << 7 | (d[9] & 127))); d += skip; left -= skip; }
     while (left > 0)
     {
@@ -340,9 +350,14 @@ static double decodeMp3 (const File& f, AudioBuffer<float>& out, double maxSecon
     if (n == 0) return 0; out.setSize (2, n + 64); out.clear(); for (int c = 0; c < 2; ++c) out.copyFrom (c, 0, ch[(size_t) c].data(), n); return rate;
 }
 
+bool decodeMp3Memory (const MemoryBlock& m, faceb::Stereo& out)
+{
+    AudioBuffer<float> b; const double rate = decodeMp3 (m, b, 400); const int n = b.getNumSamples() - 64; if (rate <= 0 || n < rate * 4) return false; for (int c = 0; c < 2; ++c) { std::vector<float> in (b.getReadPointer (c), b.getReadPointer (c) + n); if (rate == faceb::kRate) out[(size_t) c] = std::move (in); else faceb::resample (in, out[(size_t) c], rate / faceb::kRate, (int) (n * faceb::kRate / rate)); } return true;
+}
+
 bool decodeAudio (const File& file, faceb::Stereo& out, double maxSeconds, String& error)
 {
-    AudioBuffer<float> b; double rate = file.hasFileExtension ("mp3") ? decodeMp3 (file, b, maxSeconds) : 0; int n = b.getNumSamples() - 64;
+    AudioBuffer<float> b; double rate = 0; if (MemoryBlock m; file.hasFileExtension ("mp3") && file.loadFileAsData (m)) rate = decodeMp3 (m, b, maxSeconds); int n = b.getNumSamples() - 64;
     if (rate <= 0)
     {
         AudioFormatManager fm; fm.registerBasicFormats(); std::unique_ptr<AudioFormatReader> r (fm.createReaderFor (file)); if (r == nullptr || r->sampleRate < 8000) { error = "This file cannot be read"; return false; }
