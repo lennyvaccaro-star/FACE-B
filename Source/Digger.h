@@ -51,7 +51,7 @@ public:
     static bool licenceAllowed (const juce::String& url, int mode);
     static juce::File cacheFolder();
     static juce::File dataFolder();
-    static bool pickTrack (const juce::var& metadata, RecordInfo& out, std::mt19937& rng);
+    static bool pickTrack (const juce::var& metadata, RecordInfo& out, std::mt19937& rng, std::vector<RecordInfo>* siblings = nullptr);
     static void parseSearch (const juce::var& json, int licenceMode, std::vector<RecordInfo>& out, int& numFound);
     int lastFound = 0;
 private:

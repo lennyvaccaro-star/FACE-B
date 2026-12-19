@@ -36,11 +36,11 @@ static int online (const String& argv1)
         const double w = (Time::getMillisecondCounterHiRes() - t) / 1000; const auto n = p.getInfo(); if (n.key().isEmpty() || n.key() == before) { std::cout << "no record: " << p.getStatus() << std::endl; continue; } ++landed; total += w; worstWait = jmax (worstWait, i ? w : 0.0); auto r = p.getRecord(); const double st = faceb::stretchNeeded (r->grid.bpm, 130); worstStretch = jmax (worstStretch, st);
         std::cout << "next " << i + 1 << ": " << w << " s | " << n.title << " | record " << r->grid.bpm << " bpm, stretch " << roundToInt ((st - 1) * 100) << " % | clip " << n.clipSize / 1000 << " kB | ready ahead " << p.recordsReady() << std::endl;
         check (Digger::coverFile (n).existsAsFile(), "its own sleeve is here"); if (argv1.isNotEmpty() && i < 3) shot (p, File (argv1).getChildFile ("online_" + String (i + 1) + ".png"), 0);
-        p.padDown (i % 5); MessageManager::getInstance()->runDispatchLoopUntil (8000); p.padUp (i % 5);
+        p.padDown (i % 5); MessageManager::getInstance()->runDispatchLoopUntil (i < 4 ? 8000 : 2500); p.padUp (i % 5);
         if (argv1.isNotEmpty() && i < 3) { const auto wv = p.exportWav (0); if (wv.existsAsFile()) wv.copyFileTo (File (argv1).getChildFile ("pad_" + String (i + 1) + ".wav")); }
     }
     stop = true; audio.join(); std::cout << "audio: " << blocks << " blocks, " << late << " late, slowest " << worst << " ms (limit 5.33)" << std::endl;
-    check (landed == 7, "seven records landed"); check (worstWait < 12, "after the first one, never long to wait (" + String (worstWait, 1) + " s)"); check (worstStretch < 1.25, "records suit the tempo of the song"); check (late <= blocks / 1000, "the audio keeps up while digging"); return fails;
+    check (landed == 7, "seven records landed"); check (worstWait < 5, "after the first one, never long to wait (" + String (worstWait, 1) + " s)"); check (worstStretch < 1.25, "records suit the tempo of the song"); check (late <= blocks / 1000, "the audio keeps up while digging"); return fails;
 }
 
 int main (int argc, char** argv)

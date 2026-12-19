@@ -187,7 +187,7 @@ static String findCover (const var& meta)
     return best;
 }
 
-bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng)
+bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng, std::vector<RecordInfo>* siblings)
 {
     const auto cover = findCover (meta); if (cover.isEmpty()) return false; // no sleeve, no dig
     r.coverUrl = downloadUrl (r.id, cover);
@@ -205,12 +205,16 @@ bool Digger::pickTrack (const var& meta, RecordInfo& r, std::mt19937& rng)
         }
     c.erase (std::remove_if (c.begin(), c.end(), [best] (const C& x) { return x.rank != best; }), c.end());
     if (c.empty()) return false;
-    const auto& p = c[rng() % c.size()];
-    if (p.title.isNotEmpty()) r.title = p.title;
-    if (p.artist.isNotEmpty()) r.artist = p.artist;
-    r.fileUrl = downloadUrl (r.id, p.name);
-    // 46 seconds somewhere in the body of the song is all we need
-    const double bps = (double) p.size / p.len, want = 46; if (p.len > want + 8) { const double lo = p.len * 0.12, hi = jmax (lo + 0.1, jmin (p.len * 0.8, p.len - 4) - want); r.clipFrom = (int64) ((lo + (hi - lo) * (double) (rng() % 1000) / 1000.0) * bps); r.clipSize = (int64) (want * bps); }
+    std::shuffle (c.begin(), c.end(), rng); const auto album = r;
+    auto fill = [&] (const C& p, RecordInfo& to)
+    {
+        if (p.title.isNotEmpty()) to.title = p.title; if (p.artist.isNotEmpty()) to.artist = p.artist; to.fileUrl = downloadUrl (to.id, p.name); to.clipFrom = to.clipSize = 0;
+        // 46 seconds somewhere in the body of the song is all we need
+        const double bps = (double) p.size / p.len, want = 46; if (p.len > want + 8) { const double lo = p.len * 0.12, hi = jmax (lo + 0.1, jmin (p.len * 0.8, p.len - 4) - want); to.clipFrom = (int64) ((lo + (hi - lo) * (double) (rng() % 1000) / 1000.0) * bps); to.clipSize = (int64) (want * bps); }
+    };
+    fill (c[0], r);
+    // other songs of the same album cost no extra question to the site
+    if (siblings != nullptr) for (size_t i = 1; i < c.size() && i < 4; ++i) { auto q = album; fill (c[i], q); siblings->push_back (q); }
     return true;
 }
 
@@ -254,8 +258,9 @@ String Digger::findNext (const DigFilter& f, RecordInfo& out, bool& widened, con
             if (tries > 0 && tries % 12 == 0 && poolRelax < 3) { ++poolRelax; pool.clear(); continue; } // too many dead ends: look a little wider
             widened = poolRelax > 0; r = pool.back(); pool.pop_back(); seen.insert (r.id); local.seed (rng());
         }
+        if (r.fileUrl.isNotEmpty()) { out = r; return {}; }
         MemoryBlock b; if (! get (URL ("https://archive.org/metadata/" + URL::addEscapeChars (r.id, false)), b, stop, 8000000, error)) { if (error.startsWith ("No conn") || error == "stopped") return error; continue; }
-        if (pickTrack (JSON::parse (b.toString()), r, local)) { out = r; return {}; }
+        std::vector<RecordInfo> more; if (pickTrack (JSON::parse (b.toString()), r, local, &more)) { const ScopedLock sl (poolLock); if (poolFilter == f) for (auto& m : more) pool.insert (pool.begin() + (std::ptrdiff_t) (pool.size() - jmin (pool.size(), (size_t) (local() % 25))), m); out = r; return {}; }
         error = "Nothing playable found, try again";
     }
     return error;

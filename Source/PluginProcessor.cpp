@@ -10,6 +10,8 @@ ModelStore::ModelStore()
     for (auto& f : places) if (f.existsAsFile() && f.getFileName().endsWith (".fbw") && models.load (f.getFullPathName().toStdString())) { ok = true; return; }
 }
 
+static File stashFile() { return Digger::dataFolder().getChildFile ("stash.xml"); }
+
 static const StringArray& keyNames()
 {
     static const StringArray k = [] { StringArray a { "Off" }; for (int m = 0; m < 2; ++m) for (int r = 0; r < 12; ++r) { KeyInfo i; i.root = r; i.minor = m == 1; a.add (i.name()); } return a; }(); return k;
@@ -34,9 +36,10 @@ FaceBProcessor::FaceBProcessor() : AudioProcessor (BusesProperties().withOutput 
     static const char* ids[] = { "vox", "drums", "bass", "music" }; for (size_t i = 0; i < 4; ++i) { mutes[i] = g (String (ids[i]) + "Mute"); solos[i] = g (String (ids[i]) + "Solo"); }
     for (auto& p : playPos) p = -1.0f;
     status = store->ok ? "Press Next record, or drop a sound here" : "models.fbw is missing: reinstall FACE B";
-    digThread.startThread (Thread::Priority::low); renderThread.startThread (Thread::Priority::normal); for (int i = 0; i < 3; ++i) fetchers.add (new Fetcher (*this))->startThread (Thread::Priority::low); startTimerHz (12);
+    if (auto x = parseXML (stashFile())) { auto q = ValueTree::fromXml (*x); if (q.hasType ("STASH")) stash = q; }
+    digThread.startThread (Thread::Priority::low); renderThread.startThread (Thread::Priority::normal); for (int i = 0; i < 5; ++i) fetchers.add (new Fetcher (*this))->startThread (Thread::Priority::low); startTimerHz (12);
 }
-FaceBProcessor::~FaceBProcessor() { stopTimer(); ++orderId; for (auto* f : fetchers) { f->signalThreadShouldExit(); f->notify(); } landed.signal(); digThread.signalThreadShouldExit(); renderThread.signalThreadShouldExit(); digThread.notify(); renderThread.notify(); digThread.stopThread (20000); for (auto* f : fetchers) f->stopThread (20000); renderThread.stopThread (20000); }
+FaceBProcessor::~FaceBProcessor() { stopTimer(); ++orderId; for (auto* f : fetchers) { f->signalThreadShouldExit(); f->notify(); } landed.signal(); digThread.signalThreadShouldExit(); renderThread.signalThreadShouldExit(); digThread.notify(); renderThread.notify(); digThread.stopThread (20000); for (auto* f : fetchers) f->stopThread (20000); renderThread.stopThread (20000); stashLeftovers(); }
 
 //==============================================================================
 RenderSettings FaceBProcessor::renderSettings() const
@@ -108,13 +111,13 @@ std::vector<MidiNote> FaceBProcessor::midiFor (int p)
 //==============================================================================
 String FaceBProcessor::prepare (RecordInfo& i, std::shared_ptr<Record>& out, const Digger::Stop& stop, bool strict, std::mt19937& g)
 {
-    File f; if (strict && ! digger.fetchCover (i, stop)) return "no sleeve"; if (auto e = digger.fetch (i, f, stop); e.isNotEmpty()) return e;
+    File f; if (auto e = digger.fetch (i, f, stop); e.isNotEmpty()) return e;
     if (i.isLocal()) Digger::saveEmbeddedCover (f, i); else if (! strict) digger.fetchCover (i, stop);
     Stereo track; String err; if (! decodeAudio (f, track, 420, err)) return err; if (stop()) return "stopped";
     constexpr double len = 36; if (i.excerptStart < 0) { i.excerptStart = pickExcerpt (track, len, g); if (i.clipSize > 0) i.excerptStart = jmax (0.4, i.excerptStart); } // the first frames of a cut MP3 are incomplete
     const size_t o = jmin ((size_t) (i.excerptStart * kRate), track[0].size() - (size_t) (4 * kRate)), n = jmin (track[0].size() - o, (size_t) (len * kRate));
     auto r = std::make_shared<Record>(); for (size_t c = 0; c < 2; ++c) r->mix[c].assign (track[c].begin() + (std::ptrdiff_t) o, track[c].begin() + (std::ptrdiff_t) (o + n)); track = {};
-    r->grid = findGrid (r->mix); if (strict && r->grid.confidence < 1.95f) return "no beat"; if (r->grid.beats.size() < 7) return "This sound is too short"; out = r; return {};
+    r->grid = findGrid (r->mix); if (strict && r->grid.confidence < 1.95f) return "no beat"; if (r->grid.beats.size() < 7) return "This sound is too short"; out = r; return {}; // the sleeve comes after: no point fetching it for a record we will not keep
 }
 
 bool FaceBProcessor::split (RecordInfo& i, Record& r, const Digger::Stop& stop, bool background, std::mt19937& g)
@@ -127,20 +130,37 @@ bool FaceBProcessor::split (RecordInfo& i, Record& r, const Digger::Stop& stop, 
 
 int FaceBProcessor::recordsReady() const { const ScopedLock sl (basketLock); int n = 0; for (auto& b : basket) n += b->split; return n; }
 
-// three of these run quietly: they bring records home and keep the ones that suit the song's tempo
+void FaceBProcessor::stashLeftovers()
+{
+    const ScopedLock sl (basketLock); ValueTree t ("STASH"); auto put = [&] (const Ready& r) { if (! Digger::coverFile (r.info).existsAsFile()) return; auto i = r.info.toTree(); i.removeAllChildren (nullptr); ValueTree e ("R"); e.setProperty ("bpm", r.rec->grid.bpm, nullptr).setProperty ("st", r.filter.style, nullptr).setProperty ("rg", r.filter.region, nullptr).setProperty ("fm", r.filter.fame, nullptr).setProperty ("li", r.filter.licence, nullptr).setProperty ("yf", r.filter.yearFrom, nullptr).setProperty ("yt", r.filter.yearTo, nullptr); e.appendChild (i, nullptr); t.appendChild (e, nullptr); };
+    for (auto& r : basket) put (*r); for (auto& r : spare) put (*r); for (int i = 0; i < stash.getNumChildren() && t.getNumChildren() < 40; ++i) t.appendChild (stash.getChild (i).createCopy(), nullptr);
+    if (t.getNumChildren() > 0) if (auto x = t.createXml()) x->writeTo (stashFile());
+}
+std::unique_ptr<FaceBProcessor::Ready> FaceBProcessor::fromStash (const DigFilter& f)
+{
+    const double bpm = targetBpm(); const ScopedLock sl (basketLock);
+    for (int i = 0; i < stash.getNumChildren(); ++i)
+    {
+        auto e = stash.getChild (i); const DigFilter g { e["rg"], e["st"], e["fm"], e["li"], e["yf"], e["yt"] }; if (! (g == f) || (bpm > 0 && stretchNeeded (jmax (40.0, (double) e["bpm"]), bpm) > 1.1)) continue;
+        auto r = std::make_unique<Ready>(); r->info = RecordInfo::fromTree (e.getChild (0)); r->filter = f; stash.removeChild (i, nullptr); return r;
+    }
+    return {};
+}
+
+// these run quietly: they bring records home and keep the ones that suit the song's tempo
 void FaceBProcessor::fetchLoop (Thread& t)
 {
     politeThread (true); std::mt19937 g { std::random_device{}() }; int failures = 0;
     while (! t.threadShouldExit())
     {
         const auto f = getFilter(); bool wanted = digging && store->ok;
-        { const ScopedLock sl (basketLock); int n = 0; for (auto& b : basket) n += b->filter == f; wanted &= n < 5; }
+        { const ScopedLock sl (basketLock); int n = 0; for (auto& b : basket) n += b->filter == f; wanted &= n < 6; }
         if (! wanted) { t.wait (-1); continue; }
         const Digger::Stop stop = [&] { return t.threadShouldExit() || ! (getFilter() == f); };
-        auto p = std::make_unique<Ready>(); p->filter = f; auto e = digger.findNext (f, p->info, p->widened, stop);
+        auto p = fromStash (f); String e; if (! p) { p = std::make_unique<Ready>(); p->filter = f; e = digger.findNext (f, p->info, p->widened, stop); }
         if (e.isNotEmpty()) { if (e != "stopped") { { const ScopedLock sl (basketLock); fetchError = e; } landed.signal(); t.wait (jmin (30000, 1500 << jmin (4, failures++))); } continue; }
         e = prepare (p->info, p->rec, stop, true, g); if (stop()) continue; if (e.isNotEmpty()) { if (e.startsWith ("No conn") || e.startsWith ("archive.org")) { { const ScopedLock sl (basketLock); fetchError = e; } t.wait (1000); } continue; }
-        failures = 0; const double bpm = targetBpm(), stretch = bpm > 0 ? stretchNeeded (p->rec->grid.bpm, bpm) : 1.0;
+        failures = 0; const double bpm = targetBpm(), stretch = bpm > 0 ? stretchNeeded (p->rec->grid.bpm, bpm) : 1.0; if (! digger.fetchCover (p->info, stop)) continue;
         { const ScopedLock sl (basketLock); fetchError = {}; if (stretch <= 1.09 + 0.015 * jmin (6, misses.load())) { misses = 0; basket.push_back (std::move (p)); } else { ++misses; spare.push_back (std::move (p)); if (spare.size() > 3) spare.erase (spare.begin()); } }
         landed.signal(); digThread.notify();
     }
@@ -196,8 +216,15 @@ void FaceBProcessor::digLoop()
                 { const ScopedLock sl (basketLock); e = fetchError; } if ((e.isNotEmpty() && waited > 4000) || waited > 60000) break; progress = (float) (0.05 + 0.35 * (1 - std::exp (-waited / 4000))); landed.wait (200);
             }
             if (stop()) continue; wakeFetchers();
-            if (r && ! r->split) { progress = 0.45f; setStatus ("Cutting " + r->info.title.substring (0, 40)); r->split = split (r->info, *r->rec, stop, false, g); if (! r->split) continue; }
-            if (r) { publish (r->rec, r->info, true); if (r->widened) setStatus ("Rare corner: search widened"); } else setStatus (e.isNotEmpty() ? e : String ("Nothing worth chopping, try again")); busy = false; sendChangeMessage(); continue;
+            if (! r) { setStatus (e.isNotEmpty() ? e : String ("Nothing worth chopping, try again")); busy = false; sendChangeMessage(); continue; }
+            if (! r->split)
+            {   // the pads play the whole record right away ; the stems slide in underneath a moment later
+                auto quick = std::make_shared<Record>(); quick->mix = r->rec->mix; quick->grid = r->rec->grid; for (auto& st : quick->stems) for (auto& c : st) c.assign (quick->mix[0].size(), 0.0f); quick->stems[3] = quick->mix; findDownbeat (quick->grid, quick->stems); quick->key = findKey (quick->stems); chopRecord (*quick, g);
+                publish (quick, r->info, true); setStatus ("Splitting the stems"); busy = false; r->split = split (r->info, *r->rec, stop, false, g); if (! r->split) continue;
+                { const ScopedLock sl (lock); if (record != quick) continue; r->rec->grid = quick->grid; const auto drums = r->rec->chops[5]; r->rec->chops = quick->chops; if (r->rec->hasDrums) { r->rec->chops[5] = drums; } info.hasChops = true; }
+                publish (r->rec, r->info, false); if (r->widened) setStatus ("Rare corner: search widened"); sendChangeMessage(); continue;
+            }
+            publish (r->rec, r->info, true); if (r->widened) setStatus ("Rare corner: search widened"); busy = false; sendChangeMessage(); continue;
         }
         // nobody is waiting: split a few records ahead, gently
         std::unique_ptr<Ready> r; const double bpm = targetBpm();

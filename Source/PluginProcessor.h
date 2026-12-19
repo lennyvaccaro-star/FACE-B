@@ -88,9 +88,11 @@ public:
 private:
     struct DigThread : juce::Thread { FaceBProcessor& p; DigThread (FaceBProcessor& o) : Thread ("FACE B digging"), p (o) {} void run() override { p.digLoop(); } } digThread { *this };
     struct RenderThread : juce::Thread { FaceBProcessor& p; RenderThread (FaceBProcessor& o) : Thread ("FACE B cutting"), p (o) {} void run() override { p.renderLoop(); } } renderThread { *this };
+    struct Ready { std::shared_ptr<faceb::Record> rec; RecordInfo info; DigFilter filter; bool widened = false, split = false; };
     struct Fetcher : juce::Thread { FaceBProcessor& p; Fetcher (FaceBProcessor& o) : Thread ("FACE B fetching"), p (o) {} void run() override { p.fetchLoop (*this); } };
     juce::OwnedArray<Fetcher> fetchers; void fetchLoop (juce::Thread&); void wakeFetchers() { for (auto* f : fetchers) f->notify(); }
     double targetBpm() const { return *pSync > 0.5f && hostBpm > 20 ? hostBpm.load() : 0.0; }
+    void stashLeftovers(); std::unique_ptr<Ready> fromStash (const DigFilter&); juce::ValueTree stash { "STASH" };
     void digLoop();
     void renderLoop();
     void timerCallback() override;
@@ -115,7 +117,6 @@ private:
 
     // dig thread orders
     enum class Order { none, next, load }; Order order = Order::none; RecordInfo toLoad; bool loadIsHistory = false; std::atomic<int> orderId { 0 };
-    struct Ready { std::shared_ptr<faceb::Record> rec; RecordInfo info; DigFilter filter; bool widened = false, split = false; };
     std::vector<std::unique_ptr<Ready>> basket, spare; juce::CriticalSection basketLock; juce::String fetchError; std::atomic<int> misses { 0 }; std::atomic<bool> digging { false }; juce::WaitableEvent landed;
     std::atomic<float> progress { 0 }; std::atomic<bool> busy { false };
 
