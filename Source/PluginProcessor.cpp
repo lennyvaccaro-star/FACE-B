@@ -203,7 +203,8 @@ void FaceBProcessor::digLoop()
     {
         const double bpm = targetBpm(); const ScopedLock sl (basketLock); auto stale = [&] (auto& b) { return ! (b->filter == f); }; basket.erase (std::remove_if (basket.begin(), basket.end(), stale), basket.end()); spare.erase (std::remove_if (spare.begin(), spare.end(), stale), spare.end());
         auto cost = [&] (const Ready& r) { return (bpm > 0 ? stretchNeeded (r.rec->grid.bpm, bpm) : 1.0); }; int best = -1; double c = 1e9;
-        for (int i = 0; i < (int) basket.size(); ++i) { const double s = cost (*basket[(size_t) i]); const double q = s + (basket[(size_t) i]->split ? 0.0 : 0.15); if (s < 1.2 && q < c) { c = q; best = i; } }
+        for (int i = 0; i < (int) basket.size(); ++i) { const double s = cost (*basket[(size_t) i]); const double q = s + (basket[(size_t) i]->split ? 0.0 : 0.15) + (Digger::coverFile (basket[(size_t) i]->info).existsAsFile() ? 0.0 : 0.2); // its sleeve should be there too
+            if (s < 1.2 && q < c) { c = q; best = i; } }
         if (best >= 0) { auto r = std::move (basket[(size_t) best]); basket.erase (basket.begin() + best); return r; }
         if (! patient) { auto& from = ! spare.empty() ? spare : basket; for (int i = 0; i < (int) from.size(); ++i) if (const double s = cost (*from[(size_t) i]); s < c) { c = s; best = i; } if (best >= 0) { auto r = std::move (from[(size_t) best]); from.erase (from.begin() + best); return r; } }
         return {};

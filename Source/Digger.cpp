@@ -182,7 +182,7 @@ static String findCover (const var& meta)
             if (! (low.endsWith (".jpg") || low.endsWith (".jpeg") || low.endsWith (".png"))) continue;
             if (f["source"].toString() != "original" || low.contains ("spectrogram") || low.contains ("waveform") || fmt.contains ("thumb") || low.contains ("__ia_thumb") || size < 6000 || size > 12000000) continue;
             int s = 0; for (auto* k : { "cover", "front", "folder", "artwork", "sleeve" }) if (low.contains (k)) s += 10; for (auto* k : { "back", "inlay", "tray", "inside", "disc", "label", "booklet" }) if (low.contains (k)) s -= 12;
-            if (size > 4000000) s -= 2; if (s > top) { top = s; best = name; }
+            if (size > 600000) s -= 2; if (size > 3000000) s -= 4; if (s > top) { top = s; best = name; }
         }
     return best;
 }
@@ -311,7 +311,7 @@ File Digger::coverFile (const RecordInfo& r) { return cacheFolder().getChildFile
 bool Digger::fetchCover (const RecordInfo& r, const Stop& stop)
 {
     const auto f = coverFile (r); if (f.existsAsFile()) return true; if (r.coverUrl.isEmpty()) return false;
-    MemoryBlock b; String e; if (! get (URL (r.coverUrl), b, stop, 13000000, e)) return false;
+    MemoryBlock b; String e; bool ok = false; for (int t = 0; t < 3 && ! ok && ! stop(); ++t) ok = get (URL (r.coverUrl), b, stop, 13000000, e); if (! ok) return false;
     auto i = ImageFileFormat::loadFrom (b.getData(), b.getSize()); if (! i.isValid() || i.getWidth() < 60) return false;
     const int side = jmin (i.getWidth(), i.getHeight()); const auto sq = i.getWidth() > i.getHeight() * 5 / 4 || i.getHeight() > i.getWidth() * 5 / 4 ? i.getClippedImage ({ (i.getWidth() - side) / 2, (i.getHeight() - side) / 2, side, side }) : i;
     f.deleteFile(); FileOutputStream o (f); PNGImageFormat png; return o.openedOk() && png.writeImageToStream (sq.rescaled (640, 640, Graphics::highResamplingQuality).convertedToFormat (Image::RGB), o);
