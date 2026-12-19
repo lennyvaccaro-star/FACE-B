@@ -198,7 +198,7 @@ static File exportFolder() { auto f = File::getSpecialLocation (File::userDocume
 static String baseName (const RecordInfo& i, int pad, double bpm, const KeyInfo& k, double semis)
 {
     KeyInfo t = k; t.root = ((k.root + (int) std::lround (semis)) % 12 + 12) % 12; auto n = File::createLegalFileName (i.title.substring (0, 36)).trim(); if (n.isEmpty()) n = "record";
-    return n + " pad" + String (pad + 1) + " " + String (bpm, std::abs (bpm - std::round (bpm)) < 0.05 ? 0 : 1) + "bpm " + String (t.name()).replace (" minor", "m").replace (" major", "").replace ("#", "s");
+    return n + " pad" + String (pad + 1) + " " + (std::abs (bpm - std::round (bpm)) < 0.05 ? String (roundToInt (bpm)) : String (bpm, 1)) + "bpm " + String (t.name()).replace (" minor", "m").replace (" major", "").replace ("#", "s");
 }
 File FaceBProcessor::exportWav (int p)
 {
