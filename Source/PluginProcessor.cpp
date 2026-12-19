@@ -191,7 +191,7 @@ void FaceBProcessor::toggleKeep()
 }
 void FaceBProcessor::removeKept (int index) { auto c = crate(); const int n = c.getNumChildren() - 1 - index; if (n >= 0) c.removeChild (n, nullptr); if (auto x = c.createXml()) x->writeTo (crateFile()); sendChangeMessage(); }
 void FaceBProcessor::addCredit (const RecordInfo& i) { const ScopedLock sl (lock); credits.addIfNotAlreadyThere (i.credit()); }
-String FaceBProcessor::creditsText() const { const ScopedLock sl (lock); auto c = credits; if (record) c.addIfNotAlreadyThere (info.credit()); return "Samples used (found with FACE B)" + String (newLine) + newLine + c.joinIntoString (newLine); }
+String FaceBProcessor::creditsText() const { const ScopedLock sl (lock); auto c = credits; if (record) c.addIfNotAlreadyThere (info.credit()); String t; t << "Samples used (found with FACE B)" << newLine << newLine << c.joinIntoString (NewLine::getDefault()); return t; }
 
 //==============================================================================
 static File exportFolder() { auto f = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("FACE B/Samples"); f.createDirectory(); return f; }
