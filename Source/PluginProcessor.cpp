@@ -131,7 +131,7 @@ String FaceBProcessor::prepare (RecordInfo& i, std::shared_ptr<Record>& out, con
 
 bool FaceBProcessor::split (RecordInfo& i, Record& r, const Digger::Stop& stop, bool background, std::mt19937& g)
 {
-    if (! store->models.separate (r.mix, r.stems, nullptr, [this, background] (float p) { if (! background) progress = 0.45f + 0.5f * p; }, true, background) || stop()) return false;
+    if (! store->models.separate (r.mix, r.stems, stop, [this, background] (float p) { if (! background) progress = 0.45f + 0.5f * p; }, true, background) || stop()) return false;
     findDownbeat (r.grid, r.stems); r.key = findKey (r.stems); chopRecord (r, g);
     if (i.hasChops) { bool ok = true; for (auto& c : i.chops) ok &= c.startBeat >= 0 && c.beats >= 0.5 && c.startBeat + c.beats < (double) r.grid.beats.size(); if (ok) r.chops = i.chops; }
     return true;

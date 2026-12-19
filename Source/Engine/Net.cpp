@@ -163,13 +163,14 @@ static Img concat (const Img& a, const Img& b)
     return y;
 }
 
-void Models::unet (const std::string& s, const std::vector<float>& mag, std::vector<float>& out) const
+bool Models::unet (const std::string& s, const std::vector<float>& mag, std::vector<float>& out, const std::function<bool()>& cancel) const
 {
     Img h (512, 1024, 2); h.d = mag;
     std::array<Img, 6> skip;
     auto n = [&] (const char* k, int i, const char* e) { return s + "/" + k + std::to_string (i) + "/" + e; };
     for (int j = 0; j < 6; ++j)
     {
+        if (cancel && cancel()) return false;
         skip[(size_t) j] = conv (h, t (n ("c", j, "k")), t (n ("c", j, "b")), 2, 2, 1, 1, h.h / 2, h.w / 2);
         if (j == 5) break;
         h = skip[(size_t) j];
@@ -178,6 +179,7 @@ void Models::unet (const std::string& s, const std::vector<float>& mag, std::vec
     h = std::move (skip[5]);
     for (int j = 0; j < 6; ++j)
     {
+        if (cancel && cancel()) return false;
         h = deconv2 (h, t (n ("d", j, "k")), t (n ("d", j, "b")));
         elu (h); norm (h, t (n ("n", 6 + j, "s")), t (n ("n", 6 + j, "o")));
         if (j < 5) h = concat (skip[(size_t) (4 - j)], h);
@@ -186,9 +188,10 @@ void Models::unet (const std::string& s, const std::vector<float>& mag, std::vec
     sigmoid (h);
     out.resize (mag.size());
     for (size_t i = 0; i < out.size(); ++i) out[i] = h.d[i] * mag[i];
+    return true;
 }
 
-bool Models::separate (const Stereo& in, Stems& out, const std::atomic<bool>* cancel, std::function<void (float)> progress, bool fullBand, bool background) const
+bool Models::separate (const Stereo& in, Stems& out, const std::function<bool()>& cancel, std::function<void (float)> progress, bool fullBand, bool background) const
 {
     constexpr int N = 4096, hop = 1024, bins = N / 2 + 1, F = 1024, T = 512;
     using C = std::complex<float>;
@@ -230,13 +233,13 @@ bool Models::separate (const Stereo& in, Stems& out, const std::atomic<bool>* ca
         std::vector<float> mag ((size_t) T * F * 2), o;
         for (int j; (j = next++) < jobs;)
         {
-            if (cancel != nullptr && cancel->load()) return;
+            if (cancel && cancel()) return;
             const int seg = j / 4, st = j % 4;
             std::fill (mag.begin(), mag.end(), 0.0f);
             for (int f = 0; f < T && seg * T + f < frames; ++f)
                 for (int b = 0; b < F; ++b) for (int c = 0; c < 2; ++c)
                     mag[(size_t) ((f * F + b) * 2 + c)] = std::abs (spec[(size_t) c][(size_t) (seg * T + f) * bins + (size_t) b]);
-            unet (names[st], mag, o);
+            if (! unet (names[st], mag, o, cancel)) return;
             std::copy (o.begin(), o.end(), est[(size_t) st].begin() + (std::ptrdiff_t) ((size_t) (seg * T) * F * 2));
             ++done;
             if (progress) progress ((float) done.load() / (float) jobs);
@@ -249,7 +252,7 @@ bool Models::separate (const Stereo& in, Stems& out, const std::atomic<bool>* ca
         worker();
         for (auto& th : pool) th.join();
     }
-    if (cancel != nullptr && cancel->load()) return false;
+    if (cancel && cancel()) return false;
 
     // soft masks, then back to audio
     auto render = [&] (int st)

@@ -12,7 +12,7 @@ int main (int, char** a)
     const std::string r = a[2]; bool ok = true;
     auto x = rd (r + "/ex.f32"); Stereo in; for (size_t i = 0; i < x.size(); ++i) in[i % 2].push_back (x[i]);
     Stems s; auto t0 = std::chrono::steady_clock::now();
-    m.separate (in, s, nullptr, {}, false);
+    m.separate (in, s, {}, {}, false);
     printf ("separate: %.2fs for %.1fs of audio\n", std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count(), in[0].size() / 44100.0);
     for (int k = 0; k < 4; ++k)
     {
